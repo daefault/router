@@ -1,0 +1,69 @@
+# Локальный стенд S1: API Router + Redis + воркер + заглушка DLP.
+# Заглушка модели (K3) в S1 не входит в этот репозиторий - задача 9 (Ходаков).
+# Запуск: docker compose up --build
+# Проверка живости: docker compose ps; curl http://localhost:8000/healthz
+
+services:
+  redis:
+    image: redis:7-alpine
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 2s
+      timeout: 2s
+      retries: 15
+
+  dlp-stub:
+    build: .
+    command: uvicorn dlp_stub.asgi:app --host 0.0.0.0 --port 8001
+    environment:
+      DLP_STUB_MODE: ${DLP_STUB_MODE:-mask}
+      DLP_PROCESSING_S: ${DLP_PROCESSING_S:-1.0}
+      DLP_RESULT_TTL_S: ${DLP_RESULT_TTL_S:-1800}
+      DLP_TOMBSTONE_TTL_S: ${DLP_TOMBSTONE_TTL_S:-86400}
+      DLP_MAX_TEXT_BYTES: ${DLP_MAX_TEXT_BYTES:-65560}
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
+    ports:
+      - "8001:8001"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request,sys;sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8001/healthz',timeout=2).status==200 else 1)"]
+      interval: 3s
+      timeout: 3s
+      retries: 15
+
+  api:
+    build: .
+    command: uvicorn app.api.asgi:app --host 0.0.0.0 --port 8000
+    environment:
+      REDIS_URL: redis://redis:6379/0
+      MAX_TEXT_BYTES: ${MAX_TEXT_BYTES:-65560}
+      MAX_QUEUE_LENGTH: ${MAX_QUEUE_LENGTH:-100}
+      REQUEST_RAW_TTL_S: ${REQUEST_RAW_TTL_S:-600}
+      RESULT_TTL_S: ${RESULT_TTL_S:-600}
+      MAP_TTL_S: ${MAP_TTL_S:-600}
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
+    ports:
+      - "8000:8000"
+    depends_on:
+      redis:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request,sys;sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8000/healthz',timeout=2).status==200 else 1)"]
+      interval: 3s
+      timeout: 3s
+      retries: 15
+
+  worker:
+    build: .
+    command: python -m app.worker.main
+    environment:
+      REDIS_URL: redis://redis:6379/0
+      DLP_BASE_URL: http://dlp-stub:8001
+      DLP_TASK_DEADLINE_S: ${DLP_TASK_DEADLINE_S:-30}
+      DLP_POLL_INTERVAL_S: ${DLP_POLL_INTERVAL_S:-0.5}
+      DLP_HTTP_TIMEOUT_S: ${DLP_HTTP_TIMEOUT_S:-5}
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
+    depends_on:
+      redis:
+        condition: service_healthy
+      dlp-stub:
+        condition: service_healthy
