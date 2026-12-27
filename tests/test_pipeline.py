@@ -10,6 +10,7 @@ import pytest
 
 from app import storage
 from app.config import Settings
+from app.domain.models import DlpIncident
 from app.worker.dlp_client import DlpClientError, DlpResult
 from app.worker.dlp_package import DlpFragment, DlpPackage, build_package
 from app.worker.pipeline import process_request
@@ -58,14 +59,26 @@ def seed_record(
     return record
 
 
-def test_package_includes_only_new_message_and_one_fragment(
+def test_package_includes_history_files_and_new_message(
     fake_redis: FakeRedis, settings: Settings
 ) -> None:
     record = seed_record(fake_redis, settings)
     package = build_package(record)
     assert package.request_id == REQUEST_ID
     assert [(item.id, item.text) for item in package.fragments] == [
-        ("m", "Позвони +7 900 000-00-00")
+        ("h0", "Старое сообщение"),
+        ("f0", "Текст файла"),
+        ("m", "Позвони +7 900 000-00-00"),
+    ]
+    assert [(part.id, part.role, part.source) for part in package.parts] == [
+        ("h0", "user", "history"),
+        ("f0", "user", "attachment"),
+        ("m", "user", "message"),
+    ]
+    assert package.as_payload()["fragments"] == [
+        {"id": "h0", "text": "Старое сообщение"},
+        {"id": "f0", "text": "Текст файла"},
+        {"id": "m", "text": "Позвони +7 900 000-00-00"},
     ]
 
 
@@ -75,8 +88,14 @@ def test_mask_stops_at_ready_for_model(fake_redis: FakeRedis, settings: Settings
         result=DlpResult(
             request_id=REQUEST_ID,
             verdict="mask",
-            fragments=(DlpFragment(id="m", text="Позвони <PHONE_1>"),),
+            fragments=(
+                DlpFragment(id="h0", text="Старое сообщение"),
+                DlpFragment(id="f0", text="Текст файла"),
+                DlpFragment(id="m", text="Позвони <PHONE_1>"),
+            ),
             expires_at=EXPIRES,
+            incident=DlpIncident(True, {"phone": 1}),
+            asynchronous=True,
         )
     )
     process_request(fake_redis, dlp, settings, REQUEST_ID)  # type: ignore[arg-type]
@@ -87,8 +106,14 @@ def test_mask_stops_at_ready_for_model(fake_redis: FakeRedis, settings: Settings
     assert record["text"] == "Позвони <PHONE_1>"
     assert record["verdict"] == "mask"
     assert record["dlp_expires_at"] == EXPIRES
+    assert record["masked_messages"] == [
+        {"role": "user", "content": "Старое сообщение"},
+        {"role": "user", "content": "Текст файла"},
+        {"role": "user", "content": "Позвони <PHONE_1>"},
+    ]
     assert dlp.calls == 1
     assert len(dlp.packages) == 1
+    assert [item.id for item in dlp.packages[0].fragments] == ["h0", "f0", "m"]
 
 
 def test_allow_keeps_text_and_stops_at_ready_for_model(
@@ -99,8 +124,14 @@ def test_allow_keeps_text_and_stops_at_ready_for_model(
         result=DlpResult(
             request_id=REQUEST_ID,
             verdict="allow",
-            fragments=(DlpFragment(id="m", text="Позвони +7 900 000-00-00"),),
+            fragments=(
+                DlpFragment(id="h0", text="Старое сообщение"),
+                DlpFragment(id="f0", text="Текст файла"),
+                DlpFragment(id="m", text="Позвони +7 900 000-00-00"),
+            ),
             expires_at=EXPIRES,
+            incident=DlpIncident(False),
+            asynchronous=True,
         )
     )
     process_request(fake_redis, dlp, settings, REQUEST_ID)  # type: ignore[arg-type]
@@ -109,6 +140,7 @@ def test_allow_keeps_text_and_stops_at_ready_for_model(
     assert record["status"] == "pending"
     assert record["stage"] == "ready_for_model"
     assert record["text"] == "Позвони +7 900 000-00-00"
+    assert len(record["masked_messages"]) == 3
 
 
 def test_block_finishes_with_dlp_policy(fake_redis: FakeRedis, settings: Settings) -> None:

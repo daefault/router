@@ -12,7 +12,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_valida
 
 from app.core.errors import ErrorCode, safe_message_for
 from app.core.safe_logging import log_safe_event
-from app.domain.models import ModelPreference, RouterJob, TerminalResult
+from app.domain.models import Attachment, Message, ModelPreference, RouterJob, TerminalResult
 
 UUID4_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$")
 _NO_STORE = {"Cache-Control": "no-store"}
@@ -228,6 +228,8 @@ async def submit_request(request: Request, actor_id: str = Depends(_verify_auth)
         text=dto.text,
         model_preference=pref,
         allowed_model_ids=tuple(dto.allowed_model_ids),
+        context=tuple(Message(item.role, item.content) for item in dto.context),
+        attachments=tuple(Attachment(item.attachment_id, item.text) for item in dto.attachments),
     )
     try:
         di.queue.enqueue(job)

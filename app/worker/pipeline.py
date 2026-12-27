@@ -13,10 +13,13 @@ import time
 from datetime import datetime
 from typing import Any
 
+from app.domain.models import DlpCheckResult
+
 from .. import storage
 from ..config import Settings
 from .dlp_client import DlpClient, DlpClientError, DlpResult
-from .dlp_package import build_package
+from .dlp_context import CheckedContext, check_and_restore_context
+from .dlp_package import DlpPackage, build_package
 
 log = logging.getLogger(__name__)
 
@@ -100,11 +103,42 @@ def _timed_out(
     return age > settings.operation_deadline_s
 
 
-def _apply_result(record: dict[str, Any], result: DlpResult) -> None:
+def _restore_context(package: DlpPackage, result: DlpResult) -> CheckedContext | None:
+    if result.incident is None:
+        return None
+    expires_at: datetime | None = None
+    if result.expires_at is not None:
+        try:
+            expires_at = datetime.fromisoformat(result.expires_at.replace("Z", "+00:00"))
+        except ValueError:
+            return None
+    dlp_result = DlpCheckResult(
+        request_id=result.request_id,
+        status="done",
+        verdict=result.verdict,
+        fragments=result.fragments,
+        incident=result.incident,
+        expires_at=expires_at,
+        asynchronous=result.asynchronous,
+    )
+    outcome = check_and_restore_context(package, dlp_result)
+    if outcome.status != "approved" or outcome.context is None:
+        return None
+    return outcome.context
+
+
+def _apply_result(
+    record: dict[str, Any],
+    package: DlpPackage,
+    result: DlpResult,
+    context: CheckedContext,
+) -> None:
     fragments = {item.id: item.text for item in result.fragments}
-    masked_text = fragments.get("m", record.get("text", ""))
-    record["text"] = masked_text
-    record["masked_messages"] = [{"role": "user", "content": masked_text}]
+    message_part = next((part for part in package.parts if part.source == "message"), None)
+    record["text"] = fragments.get(message_part.id, record.get("text", "")) if message_part else ""
+    record["masked_messages"] = [
+        {"role": message.role, "content": message.content} for message in context.messages
+    ]
     record["verdict"] = result.verdict
     record["dlp_expires_at"] = result.expires_at
     record["stage"] = "ready_for_model"
@@ -152,8 +186,12 @@ def process_request(
     if result.verdict == "block":
         return _finish_blocked(client, settings, request_id, result)
 
+    context = _restore_context(package, result)
+    if context is None:
+        return _finish_failed(client, settings, request_id, "DLP_INVALID_RESPONSE")
+
     def mutate(updated: dict[str, Any]) -> None:
-        _apply_result(updated, result)
+        _apply_result(updated, package, result, context)
 
     updated = storage.update_request(
         client,

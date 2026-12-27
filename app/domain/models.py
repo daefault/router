@@ -136,6 +136,12 @@ class DlpCheckResult:
 
 
 @dataclass(frozen=True)
+class Attachment:
+    attachment_id: str
+    text: str
+
+
+@dataclass(frozen=True)
 class RouterJob:
     request_id: str
     chat_id: str
@@ -143,6 +149,8 @@ class RouterJob:
     text: str
     model_preference: ModelPreference = field(default_factory=ModelPreference)
     allowed_model_ids: tuple[str, ...] = ()
+    context: tuple[Message, ...] = ()
+    attachments: tuple[Attachment, ...] = ()
 
 
 @dataclass(frozen=True)

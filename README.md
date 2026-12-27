@@ -1,17 +1,20 @@
 # Router
 
-Сервис LLM Gateway: принимает запрос ЛК, проверяет текст в DLP, хранит статус и
-результат. Вызов модели, выбор модели, бюджет и события в текущий объём не входят.
+Сервис LLM Gateway: принимает запрос ЛК, проверяет весь контекст в DLP одним
+пакетом, выбирает модель и возвращает результат. В активном контуре используются
+заглушки DLP и модели; бюджет и события пока не входят.
 
 ## Что внутри
 
 | Компонент | Что делает | Код |
 |---|---|---|
-| API Router | `POST /v1/requests`, `GET /v1/requests/{request_id}`, лимиты и повторы | `app/api/` |
-| Воркер | Забирает `request_id` из очереди, отправляет один пакет в DLP, сохраняет `stage=ready_for_model` или итог | `app/worker/` |
+| API Router | `POST /v1/requests`, `GET /v1/requests/{request_id}`, лимиты и повторы | `app/main.py`, `app/api/v1/` |
+| Модельный этап | DLP-проверка пакета, выбор модели, один вызов адаптера, сохранение итога | `app/application/` |
 | Клиент DLP | `POST /interop/v1/check`, опрос `GET /interop/v1/check/{request_id}`, Bearer, дедлайн 20 с | `app/worker/dlp_client.py` |
-| Сборка пакета | Один пакет фрагментов; сейчас только новое сообщение | `app/worker/dlp_package.py` |
+| Сборка пакета | История, файлы и новое сообщение одним пакетом; роли и порядок остаются у Router | `app/worker/dlp_package.py` |
+| Проверенный контекст | Восстановление сообщений только из ответа DLP | `app/worker/dlp_context.py` |
 | Заглушка DLP | interop K2 1.0.0, режимы `allow/mask/fail/hang/unavailable` | `dlp_stub/` |
+| Заглушка модели | Один настроенный `demo-model`, запоминает полученные запросы | `app/infrastructure/mock_provider.py` |
 
 ## Запуск
 
@@ -29,21 +32,23 @@ curl http://localhost:8001/health/ready
 
 ### Демо-запрос
 
-Пока в API остаётся временный заголовок `X-User-Id` (см. «Осознанные отступления»).
-Используйте синтетический UUID4 и синтетический телефон.
+Активный API использует `Authorization: Bearer` и `X-Actor-Id` из K1.
+Используйте синтетический UUID4, телефон и почту.
 
 ```bash
 REQUEST_ID=$(python -c 'import uuid; print(uuid.uuid4())')
 curl -s -X POST http://localhost:8000/v1/requests \
   -H "Content-Type: application/json" \
-  -H "X-User-Id: user-1" \
-  -d "{\"request_id\":\"$REQUEST_ID\",\"chat_id\":\"chat-demo-001\",\"text\":\"Позвони по номеру +7 900 000-00-00\",\"context\":[],\"attachments\":[],\"model_preference\":{\"mode\":\"auto\"},\"allowed_model_ids\":[\"demo-model\"]}"
-curl -s -H "X-User-Id: user-1" "http://localhost:8000/v1/requests/$REQUEST_ID"
-docker compose exec redis redis-cli GET "router:req:$REQUEST_ID"
+  -H "Authorization: Bearer SYNTHETIC-K1-SERVICE-TOKEN" \
+  -H "X-Actor-Id: user-1" \
+  -d "{\"request_id\":\"$REQUEST_ID\",\"chat_id\":\"chat-demo-001\",\"text\":\"Сделай тон деловым\",\"context\":[{\"role\":\"user\",\"content\":\"Мой телефон +7 900 000-00-00\"}],\"attachments\":[{\"attachment_id\":\"att-1\",\"text\":\"Почта ivan@example.invalid\"}],\"model_preference\":{\"mode\":\"required\",\"model_id\":\"demo-model\"},\"allowed_model_ids\":[\"demo-model\"]}"
+sleep 1
+curl -s -H "Authorization: Bearer SYNTHETIC-K1-SERVICE-TOKEN" \
+  -H "X-Actor-Id: user-1" "http://localhost:8000/v1/requests/$REQUEST_ID"
 ```
 
-После этапа DLP запись остаётся `pending` со `stage=ready_for_model`, а телефон в
-поле `text` заменён на `<PHONE_1>`. Модель не вызывается.
+История, файл и новое сообщение уходят в DLP одним пакетом. В заглушку модели и в
+ответ попадают только замены `<PHONE_1>` и `<EMAIL_1>`, исходных значений нет.
 
 ## Запуск без Docker
 
@@ -51,9 +56,7 @@ docker compose exec redis redis-cli GET "router:req:$REQUEST_ID"
 
 ```bash
 poetry install
-poetry run uvicorn app.api.asgi:app --port 8000
-poetry run uvicorn dlp_stub.asgi:app --port 8001
-poetry run python -m app.worker.main
+poetry run uvicorn app.main:app --port 8000
 ```
 
 ## Проверки
@@ -119,13 +122,13 @@ REDIS_TEST_URL=redis://localhost:6379/15 poetry run pytest -q tests/test_integra
 | HTTP | Код | Когда |
 |---|---|---|
 | 400 | `INVALID_REQUEST` | JSON не разобран |
-| 401 | `UNAUTHORIZED` | Нет или некорректен `X-User-Id` |
+| 401 | `UNAUTHORIZED` | Нет или некорректен `Authorization` / `X-Actor-Id` |
 | 404 | `NOT_FOUND` | Операции нет или она чужая |
 | 409 | `CONFLICT` | Тот же `request_id`, другое содержимое |
 | 410 | `RESULT_EXPIRED` | Результат удалён, отпечаток ещё жив |
-| 413 | `REQUEST_TOO_LARGE` | Тело или текст больше лимита |
+| 413 | `PAYLOAD_TOO_LARGE` | Тело или текст больше лимита |
 | 422 | `INVALID_REQUEST` / `MODEL_FORBIDDEN` | Поля или required-модель |
-| 429 | `QUEUE_FULL` | Очередь заполнена |
+| 429 | `RATE_LIMITED` | Очередь заполнена |
 | 503 | `SERVICE_UNAVAILABLE` | Redis или DLP не готовы |
 
 Повтор проверяется раньше очереди и готовности. Для повтора возвращается 200 с
@@ -153,9 +156,9 @@ blocked-операция проверяется подменой ответа в
 
 ## Осознанные отступления и границы
 
-- **Заголовки K1.** В этом диалоге оставлен `X-User-Id`: `Authorization: Bearer`
-  и `X-Actor-Id` из K1 0.5.0 не вводились. Поэтому 403 по правам метода сейчас
-  не реализуется; 401 возвращается при отсутствии/некорректности `X-User-Id`.
+- **Заголовки K1.** Активный `app.main` использует `Authorization: Bearer` и
+  `X-Actor-Id`. Исторический `app/api/main.py` ещё принимает `X-User-Id` и в
+  docker-compose не поднимается.
 - **`expires_at` в K1.** Схема ROUTING не содержит поле в ответах `done`/`failed`,
   поэтому оно не добавлено. Срок результата хранится внутри записи и даёт 410
   после истечения.
@@ -163,11 +166,11 @@ blocked-операция проверяется подменой ответа в
   оба HTTP-кода дают `DLP_UNAVAILABLE`. В `DLP_K2_ANSWERS.md` для них указаны
   `DLP_AUTH`/`DLP_FORBIDDEN`, но эти коды не входят в контракт и до его
   изменения не внедряются.
-- Очередь остаётся списком Redis (`LPUSH`/`BRPOP`); Streams, поколения
-  обработчика и `XACK` не вводились. Модель, `dispatching`, бюджет, события и
-  `/v1/models` не реализованы.
-- История и файлы в пакет DLP пока не входят: по заданию в спринте 2 отправляется
-  только новое сообщение. Сборка вынесена в `dlp_package.py`.
+- Активный контур пока использует in-memory очередь; Redis Streams, поколения
+  обработчика, `XACK`, `dispatching`, бюджет и события не внедрены.
+- История, файлы и новое сообщение входят в пакет DLP на каждом ходе; сборка и
+  восстановление проверенного контекста — `app/worker/dlp_package.py` и
+  `app/worker/dlp_context.py`.
 - Карта замен DLP больше не используется: interop K2 возвращает готовый текст.
   Исходный текст очищается при завершении операции.
 - Выбранный адрес DLP в запись операции не сохраняется: в настройках один адрес.
@@ -191,13 +194,13 @@ blocked-операция проверяется подменой ответа в
 отдельно. Реальные данные и реальный провайдер до приёмки безопасности не
 используются.
 
-## Модельный этап (переходное состояние после слияния)
+## Активный контур и модельный этап
 
-В ветке xdh реализованы слои по архитектурной базе 0.5: `app/domain` (модели, политика
-маршрутизации, security gate), `app/application` (processor, порты), `app/infrastructure`
-(адаптер-заглушка mock_provider, adapter_factory), `app/workers`, отдельная сборка
-`app/main.py` и роуты `/v1/models` (`app/api/v1/routes.py`). До консолидации этот каркас
-лежит рядом с рабочим контуром `app/api` + `app/worker` и НЕ используется docker-compose.
-Подключение модельного этапа в рабочий контур — задача 8 спринта 2. Объединение двух
-каркасов в одно приложение — консолидация в начале спринта 3. Описание правил выбора
-модели: docs/BOOKSTACK_MODEL_SELECTION_276.md, демо-сценарий: docs/DEMO_SCENARIO_277.md.
+`docker-compose.yml` и `uvicorn app.main:app` поднимают контур с модельным этапом:
+`app/main.py` → `app/api/v1/routes.py` → `app/application/processor.py` → DLP →
+`CheckedContext` → адаптер. Полный контекст (история, файлы, новое сообщение)
+проверяется одним пакетом на каждом ходе. Старые `app/api/main.py` и `app/worker/`
+остаются в дереве как исторический контур и в compose не используются для API.
+
+Описание правил выбора модели: docs/BOOKSTACK_MODEL_SELECTION_276.md, демо-сценарий:
+docs/DEMO_SCENARIO_277.md.
