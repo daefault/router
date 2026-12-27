@@ -21,6 +21,8 @@ from typing import Any, Literal, NoReturn, cast
 
 import httpx
 
+from app.domain.models import DlpIncident
+
 from .dlp_package import DlpFragment, DlpPackage
 
 log = logging.getLogger(__name__)
@@ -39,6 +41,8 @@ class DlpResult:
     verdict: Verdict
     fragments: tuple[DlpFragment, ...]
     expires_at: str | None
+    incident: DlpIncident | None = None
+    asynchronous: bool = False
 
 
 class DlpClientError(Exception):
@@ -255,13 +259,15 @@ class DlpClient:
                     if not isinstance(item.text, str):
                         self._invalid("DLP fragment text is not a string", body)
 
-        self._validate_incident(body, str(result_verdict))
+        incident = self._validate_incident(body, str(result_verdict))
         expires_at = self._validate_expires_at(body, polled=polled)
         return DlpResult(
             request_id=package.request_id,
             verdict=result_verdict,
             fragments=fragments,
             expires_at=expires_at,
+            incident=incident,
+            asynchronous=polled,
         )
 
     def _parse_fragments(
@@ -287,7 +293,7 @@ class DlpClient:
             if got.id != expected.id:
                 self._invalid("DLP fragment id or order does not match", body)
 
-    def _validate_incident(self, body: dict[str, Any], verdict: str) -> None:
+    def _validate_incident(self, body: dict[str, Any], verdict: str) -> DlpIncident:
         incident = body.get("incident")
         if not isinstance(incident, dict):
             self._invalid("DLP incident is missing", body)
@@ -297,14 +303,17 @@ class DlpClient:
         counts = incident.get("entity_counts")
         if not isinstance(counts, dict):
             self._invalid("DLP incident.entity_counts is not an object", body)
+        parsed_counts: dict[str, int] = {}
         for name, count in counts.items():
             if not isinstance(name, str) or not isinstance(count, int) or isinstance(count, bool):
                 self._invalid("DLP incident.entity_counts is invalid", body)
             if count < 0:
                 self._invalid("DLP incident.entity_counts is negative", body)
+            parsed_counts[name] = count
         if verdict in ("mask", "block"):
-            if not detected or not any(value > 0 for value in counts.values()):
+            if not detected or not any(value > 0 for value in parsed_counts.values()):
                 self._invalid("DLP incident is not confirmed", body)
+        return DlpIncident(detected, parsed_counts)
 
     def _validate_expires_at(self, body: dict[str, Any], *, polled: bool) -> str | None:
         value = body.get("expires_at")
