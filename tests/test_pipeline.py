@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
+from time import time as real_time
 from typing import Any
 
 import pytest
@@ -34,7 +35,13 @@ class FakeDlp:
         return self.result
 
 
-def seed_record(fake_redis: FakeRedis, settings: Settings) -> dict[str, Any]:
+def seed_record(
+    fake_redis: FakeRedis,
+    settings: Settings,
+    *,
+    age_seconds: int = 0,
+) -> dict[str, Any]:
+    created_at = datetime.fromtimestamp(real_time() - age_seconds, timezone.utc)
     record = storage.new_record(
         request_id=REQUEST_ID,
         chat_id="chat-1",
@@ -45,7 +52,7 @@ def seed_record(fake_redis: FakeRedis, settings: Settings) -> dict[str, Any]:
         model_preference={"mode": "auto"},
         allowed_model_ids=["model-a"],
         fingerprint="fingerprint",
-        now_iso="2026-12-27T00:00:00Z",
+        now_iso=created_at.isoformat().replace("+00:00", "Z"),
     )
     storage.save_request(fake_redis, record, settings.request_raw_ttl_s)
     return record
@@ -141,6 +148,82 @@ def test_dlp_timeout_finishes_failed_and_clears_text(
     assert record["text"] == ""
     assert record["context"] == []
     assert record["attachments"] == []
+
+
+def test_queue_wait_over_timeout_finishes_failed_timeout(
+    fake_redis: FakeRedis,
+    settings: Settings,
+) -> None:
+    config = settings.model_copy(update={"operation_deadline_s": 1000.0})
+    seed_record(fake_redis, config, age_seconds=31)
+    dlp = FakeDlp(error=DlpClientError("DLP_TIMEOUT", "DLP must not be called"))
+    process_request(fake_redis, dlp, config, REQUEST_ID)  # type: ignore[arg-type]
+    record = storage.get_request(fake_redis, REQUEST_ID)
+    assert record is not None
+    assert record["status"] == "failed"
+    assert record["error"] == {
+        "code": "TIMEOUT",
+        "message": "Request could not be processed",
+    }
+    assert record["stage"] is None
+    assert record["text"] == ""
+    assert dlp.calls == 0
+
+
+def test_operation_deadline_over_timeout_finishes_failed_timeout(
+    fake_redis: FakeRedis,
+    settings: Settings,
+) -> None:
+    config = settings.model_copy(update={"queue_wait_timeout_s": 1000.0})
+    seed_record(fake_redis, config, age_seconds=181)
+    dlp = FakeDlp(error=DlpClientError("DLP_TIMEOUT", "DLP must not be called"))
+    process_request(fake_redis, dlp, config, REQUEST_ID)  # type: ignore[arg-type]
+    record = storage.get_request(fake_redis, REQUEST_ID)
+    assert record is not None
+    assert record["status"] == "failed"
+    assert record["error"] == {
+        "code": "TIMEOUT",
+        "message": "Request could not be processed",
+    }
+    assert record["stage"] is None
+    assert record["text"] == ""
+    assert dlp.calls == 0
+
+
+def test_operation_timeout_after_dlp_finishes_failed_timeout(
+    fake_redis: FakeRedis,
+    settings: Settings,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    config = settings.model_copy(update={"queue_wait_timeout_s": 1000.0})
+    seed_record(fake_redis, config, age_seconds=179)
+    dlp = FakeDlp(
+        result=DlpResult(
+            request_id=REQUEST_ID,
+            verdict="allow",
+            fragments=(DlpFragment(id="m", text="Позвони +7 900 000-00-00"),),
+            expires_at=EXPIRES,
+        )
+    )
+    start = real_time()
+    # Первый вызов time.time() в тесте делает FakeRedis при чтении записи.
+    clock = iter([start, start, start + 2])
+    monkeypatch.setattr(
+        "app.worker.pipeline.time.time",
+        lambda: next(clock, start + 3),
+    )
+    process_request(fake_redis, dlp, config, REQUEST_ID)  # type: ignore[arg-type]
+    record = storage.get_request(fake_redis, REQUEST_ID)
+    assert record is not None
+    assert record["status"] == "failed"
+    assert record["error"] == {
+        "code": "TIMEOUT",
+        "message": "Request could not be processed",
+    }
+    assert record["stage"] is None
+    assert record["stage"] != "ready_for_model"
+    assert record["text"] == ""
+    assert dlp.calls == 1
 
 
 @pytest.mark.parametrize(
