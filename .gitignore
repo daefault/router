@@ -1,0 +1,11 @@
+@"
+__pycache__/
+*.py[cod]
+.env
+.venv/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+"@ | Set-Content -Encoding UTF8 .gitignore
+
+Get-ChildItem -Recurse -Directory -Filter "__pycache__" | Remove-Item -Recurse -Force
