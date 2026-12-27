@@ -1,0 +1,149 @@
+"""Воркер: переходы DLP-этапа без вызова модели."""
+
+from __future__ import annotations
+
+from datetime import datetime, timedelta, timezone
+from typing import Any
+
+from app import storage
+from app.config import Settings
+from app.worker.dlp_client import DlpClientError, DlpResult
+from app.worker.dlp_package import DlpFragment, DlpPackage, build_package
+from app.worker.pipeline import process_request
+from tests.conftest import FakeRedis
+
+REQUEST_ID = "81823796-ec17-4911-a66e-062ac0a378b2"
+EXPIRES = (datetime.now(timezone.utc) + timedelta(minutes=5)).isoformat().replace("+00:00", "Z")
+
+
+class FakeDlp:
+    def __init__(self, result: DlpResult | None = None, error: DlpClientError | None = None):
+        self.result = result
+        self.error = error
+        self.calls = 0
+        self.packages: list[DlpPackage] = []
+
+    def check(self, package: DlpPackage) -> DlpResult:
+        self.calls += 1
+        self.packages.append(package)
+        if self.error is not None:
+            raise self.error
+        assert self.result is not None
+        return self.result
+
+
+def seed_record(fake_redis: FakeRedis, settings: Settings) -> dict[str, Any]:
+    record = storage.new_record(
+        request_id=REQUEST_ID,
+        chat_id="chat-1",
+        owner="user-1",
+        text="Позвони +7 900 000-00-00",
+        context=[{"role": "user", "content": "Старое сообщение"}],
+        attachments=[{"attachment_id": "att-1", "text": "Текст файла"}],
+        model_preference={"mode": "auto"},
+        allowed_model_ids=["model-a"],
+        fingerprint="fingerprint",
+        now_iso="2026-12-27T00:00:00Z",
+    )
+    storage.save_request(fake_redis, record, settings.request_raw_ttl_s)
+    return record
+
+
+def test_package_includes_only_new_message_and_one_fragment(
+    fake_redis: FakeRedis, settings: Settings
+) -> None:
+    record = seed_record(fake_redis, settings)
+    package = build_package(record)
+    assert package.request_id == REQUEST_ID
+    assert [(item.id, item.text) for item in package.fragments] == [
+        ("m", "Позвони +7 900 000-00-00")
+    ]
+
+
+def test_mask_stops_at_ready_for_model(fake_redis: FakeRedis, settings: Settings) -> None:
+    seed_record(fake_redis, settings)
+    dlp = FakeDlp(
+        result=DlpResult(
+            request_id=REQUEST_ID,
+            verdict="mask",
+            fragments=(DlpFragment(id="m", text="Позвони <PHONE_1>"),),
+            expires_at=EXPIRES,
+        )
+    )
+    process_request(fake_redis, dlp, settings, REQUEST_ID)  # type: ignore[arg-type]
+    record = storage.get_request(fake_redis, REQUEST_ID)
+    assert record is not None
+    assert record["status"] == "pending"
+    assert record["stage"] == "ready_for_model"
+    assert record["text"] == "Позвони <PHONE_1>"
+    assert record["verdict"] == "mask"
+    assert record["dlp_expires_at"] == EXPIRES
+    assert dlp.calls == 1
+    assert len(dlp.packages) == 1
+
+
+def test_allow_keeps_text_and_stops_at_ready_for_model(
+    fake_redis: FakeRedis, settings: Settings
+) -> None:
+    seed_record(fake_redis, settings)
+    dlp = FakeDlp(
+        result=DlpResult(
+            request_id=REQUEST_ID,
+            verdict="allow",
+            fragments=(DlpFragment(id="m", text="Позвони +7 900 000-00-00"),),
+            expires_at=EXPIRES,
+        )
+    )
+    process_request(fake_redis, dlp, settings, REQUEST_ID)  # type: ignore[arg-type]
+    record = storage.get_request(fake_redis, REQUEST_ID)
+    assert record is not None
+    assert record["status"] == "pending"
+    assert record["stage"] == "ready_for_model"
+    assert record["text"] == "Позвони +7 900 000-00-00"
+
+
+def test_block_finishes_with_dlp_policy(fake_redis: FakeRedis, settings: Settings) -> None:
+    seed_record(fake_redis, settings)
+    dlp = FakeDlp(
+        result=DlpResult(
+            request_id=REQUEST_ID,
+            verdict="block",
+            fragments=(),
+            expires_at=EXPIRES,
+        )
+    )
+    process_request(fake_redis, dlp, settings, REQUEST_ID)  # type: ignore[arg-type]
+    record = storage.get_request(fake_redis, REQUEST_ID)
+    assert record is not None
+    assert record["status"] == "blocked"
+    assert record["reason_code"] == "DLP_POLICY"
+    assert record["text"] == ""
+    assert "result_expires_at" in record
+
+
+def test_dlp_timeout_finishes_failed_and_clears_text(
+    fake_redis: FakeRedis, settings: Settings
+) -> None:
+    seed_record(fake_redis, settings)
+    dlp = FakeDlp(error=DlpClientError("DLP_TIMEOUT", "DLP check deadline exceeded"))
+    process_request(fake_redis, dlp, settings, REQUEST_ID)  # type: ignore[arg-type]
+    record = storage.get_request(fake_redis, REQUEST_ID)
+    assert record is not None
+    assert record["status"] == "failed"
+    assert record["error"] == {
+        "code": "DLP_TIMEOUT",
+        "message": "Request could not be processed",
+    }
+    assert record["stage"] is None
+    assert record["text"] == ""
+    assert record["context"] == []
+    assert record["attachments"] == []
+
+
+def test_ready_for_model_is_not_processed_twice(fake_redis: FakeRedis, settings: Settings) -> None:
+    record = seed_record(fake_redis, settings)
+    record["stage"] = "ready_for_model"
+    storage.save_request(fake_redis, record, 600)
+    dlp = FakeDlp(error=DlpClientError("DLP_TIMEOUT", "should not be called"))
+    process_request(fake_redis, dlp, settings, REQUEST_ID)  # type: ignore[arg-type]
+    assert dlp.calls == 0
