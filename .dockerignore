@@ -1,6 +1,8 @@
 .git
 .gitignore
 .env
+infra/stand/certs
+infra/stand/redis/users.acl
 .venv
 venv
 .tools

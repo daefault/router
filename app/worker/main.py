@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import logging
+import signal
+from types import FrameType
 from typing import Any, cast
 
 from redis.exceptions import ResponseError
@@ -16,7 +18,14 @@ from .pipeline import process_request
 log = logging.getLogger(__name__)
 
 
+def _handle_stop(_signum: int, _frame: FrameType | None) -> None:
+    # Docker останавливает контейнер SIGTERM: переводим его в штатный выход
+    # из цикла, чтобы закрыть клиенты DLP и Redis.
+    raise KeyboardInterrupt
+
+
 def main() -> None:
+    signal.signal(signal.SIGTERM, _handle_stop)
     settings = Settings.from_env()
     setup_logging(settings.log_level)
     client = make_redis_client(settings.redis_url)
