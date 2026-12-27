@@ -12,6 +12,6 @@ RUN pip install --no-cache-dir poetry \
 
 COPY . .
 
-# По умолчанию поднимается API Router; команды остальных сервисов
-# заданы в docker-compose.yml (dlp-stub, worker).
-CMD ["uvicorn", "app.api.asgi:app", "--host", "0.0.0.0", "--port", "8000"]
+# По умолчанию поднимается API Router с модельным этапом; команды остальных
+# сервисов заданы в docker-compose.yml.
+CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000"]

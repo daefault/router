@@ -13,7 +13,6 @@ from app.domain.models import (
     Capability,
     CheckedRequest,
     DlpCheckResult,
-    DlpFragment,
     ProviderAdapter,
     ProviderError,
     RouterJob,
@@ -21,7 +20,8 @@ from app.domain.models import (
     utc_now,
 )
 from app.domain.routing_policy import select_single_model
-from app.domain.security_gate import evaluate_dlp_result
+from app.worker.dlp_context import check_and_restore_context
+from app.worker.dlp_package import PackageLimitError, build_package
 
 _ADAPTER_CODE_MAP: dict[str, str] = {
     "MODEL_UNAVAILABLE": ErrorCode.MODEL_UNAVAILABLE.value,
@@ -78,42 +78,51 @@ class RequestProcessor:
         started = self._monotonic()
         deadline = started + self._settings.operation_deadline_seconds
 
-        if not job.text:
+        record = {
+            "request_id": job.request_id,
+            "text": job.text,
+            "context": [{"role": message.role, "content": message.content} for message in job.context],
+            "attachments": [
+                {"attachment_id": item.attachment_id, "text": item.text} for item in job.attachments
+            ],
+        }
+        try:
+            package = build_package(record)
+        except (PackageLimitError, ValueError):
+            return self._finish_fail(job, ErrorCode.CONTEXT_UNSAFE.value, started)
+        if not package.fragments:
             return self._finish_fail(job, ErrorCode.CONTEXT_UNSAFE.value, started)
 
-        fragments = (DlpFragment("m", job.text),)
         try:
-            dlp_res = await self._dlp.check_batch(job.request_id, fragments, self._settings.dlp_deadline_seconds)
+            dlp_res = await self._dlp.check_batch(
+                job.request_id, package.fragments, self._settings.dlp_deadline_seconds
+            )
         except Exception:
             dlp_res = DlpCheckResult(job.request_id, "failed", error_code=ErrorCode.DLP_UNAVAILABLE.value)
 
-        gate = evaluate_dlp_result(
-            request_id=job.request_id,
-            original_fragments=fragments,
-            dlp_result=dlp_res,
-            now=self._clock(),
-        )
+        outcome = check_and_restore_context(package, dlp_res, now=self._clock())
         log_safe_event(
-            self._logger, "dlp_checked", request_id=job.request_id, status=gate.status, code=gate.code
+            self._logger, "dlp_checked", request_id=job.request_id, status=outcome.status, code=outcome.code
         )
 
-        if gate.status == "blocked":
+        if outcome.status == "blocked":
             res = TerminalResult(job.request_id, job.chat_id, "blocked", reason_code=ErrorCode.DLP_POLICY.value)
             return self._commit(job, res, started)
-        if gate.status != "approved":
-            return self._finish_fail(job, gate.code or ErrorCode.DLP_UNAVAILABLE.value, started)
+        if outcome.status != "approved" or outcome.context is None:
+            return self._finish_fail(job, outcome.code or ErrorCode.DLP_UNAVAILABLE.value, started)
 
         if self._monotonic() >= deadline:
             return self._finish_fail(job, ErrorCode.TIMEOUT.value, started)
-        if gate.expires_at is not None and gate.expires_at <= self._clock():
+        if outcome.expires_at is not None and outcome.expires_at <= self._clock():
             return self._finish_fail(job, ErrorCode.DLP_EXPIRED.value, started)
 
+        checked_messages = outcome.context.messages
         choice = select_single_model(
             preference=job.model_preference,
             allowed_model_ids=job.allowed_model_ids,
             catalog=self._catalog,
             default_model_id=self._settings.default_model_id,
-            checked_messages=gate.messages,
+            checked_messages=checked_messages,
             default_max_output_tokens=self._settings.default_max_output_tokens,
         )
         if choice.capability is None:
@@ -123,7 +132,7 @@ class RequestProcessor:
         checked_req = CheckedRequest(
             request_id=job.request_id,
             model_id=cap.model_id,
-            messages=gate.messages,
+            messages=checked_messages,
             max_output_tokens=choice.max_output_tokens,
         )
 
