@@ -115,15 +115,49 @@ def test_empty_allowed_model_list_is_rejected(client: TestClient) -> None:
     assert response.status_code == 422
 
 
-def test_text_of_65536_bytes_is_accepted(client: TestClient) -> None:
-    response = post(client, make_payload(text="a" * 65536))
+def test_text_of_65536_bytes_is_accepted(client: TestClient, fake_redis: FakeRedis) -> None:
+    payload = make_payload(text="a" * 65536)
+    response = post(client, payload)
     assert response.status_code == 202
+    record = storage.get_request(fake_redis, payload["request_id"])
+    assert record is not None
+    assert record["text"] == payload["text"]
 
 
-def test_text_of_65537_bytes_is_rejected(client: TestClient) -> None:
-    response = post(client, make_payload(text="a" * 65537))
+def test_text_of_65537_bytes_is_rejected(client: TestClient, fake_redis: FakeRedis) -> None:
+    payload = make_payload(text="a" * 65537)
+    response = post(client, payload)
     assert response.status_code == 413
     assert response.json()["error"]["code"] == "REQUEST_TOO_LARGE"
+    assert fake_redis.llen("router:queue") == 0
+    assert storage.get_request(fake_redis, payload["request_id"]) is None
+
+
+def test_21st_context_message_is_rejected(client: TestClient) -> None:
+    payload = make_payload(
+        context=[{"role": "user", "content": "a"} for _ in range(21)],
+    )
+    response = post(client, payload)
+    assert response.status_code == 422
+    assert response.json()["error"]["code"] == "INVALID_REQUEST"
+
+
+def test_5th_attachment_is_rejected(client: TestClient) -> None:
+    payload = make_payload(
+        attachments=[{"attachment_id": f"att-{i}", "text": "a"} for i in range(5)],
+    )
+    response = post(client, payload)
+    assert response.status_code == 422
+    assert response.json()["error"]["code"] == "INVALID_REQUEST"
+
+
+def test_20_context_messages_and_4_attachments_are_accepted(client: TestClient) -> None:
+    payload = make_payload(
+        context=[{"role": "user", "content": "a"} for _ in range(20)],
+        attachments=[{"attachment_id": f"att-{i}", "text": "a"} for i in range(4)],
+    )
+    response = post(client, payload)
+    assert response.status_code == 202
 
 
 def test_text_limit_counts_attachments_and_context(client: TestClient) -> None:
