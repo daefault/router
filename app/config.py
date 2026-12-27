@@ -28,8 +28,12 @@ class Settings(BaseSettings):
     max_queue_length: int = Field(default=100, ge=1)
     max_body_bytes: int = Field(default=512 * 1024, ge=1)
     max_text_bytes: int = Field(default=64 * 1024, ge=1)
+    max_context_messages: int = Field(default=20, ge=1)
+    max_attachments: int = Field(default=4, ge=1)
 
     # Таймауты и опрос DLP
+    queue_wait_timeout_s: float = Field(default=30.0, gt=0)
+    operation_deadline_s: float = Field(default=180.0, gt=0)
     dlp_task_deadline_s: float = Field(default=20.0, gt=0)
     dlp_poll_start_s: float = Field(default=0.25, gt=0)
     dlp_poll_max_s: float = Field(default=1.0, gt=0)

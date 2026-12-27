@@ -92,7 +92,11 @@ REDIS_TEST_URL=redis://localhost:6379/15 poetry run pytest -q tests/test_integra
 |---|---:|---|
 | `MAX_BODY_BYTES` | 524288 | Тело JSON, превышение → 413 |
 | `MAX_TEXT_BYTES` | 65536 | Новое сообщение + история + файлы, байт UTF-8 |
+| `MAX_CONTEXT_MESSAGES` | 20 | Сообщения истории, превышение → 422 |
+| `MAX_ATTACHMENTS` | 4 | Файлы, превышение → 422 |
 | `MAX_QUEUE_LENGTH` | 100 | Длина очереди, превышение → 429 |
+| `QUEUE_WAIT_TIMEOUT_S` | 30 | Ожидание в очереди, больше → `failed` `TIMEOUT` |
+| `OPERATION_DEADLINE_S` | 180 | Общий срок операции, больше → `failed` `TIMEOUT` |
 | `RESULT_TTL_S` | 600 | Хранение результата после завершения |
 | `REPLAY_TTL_S` | 86400 | Защита от повторов по отпечатку |
 | `REQUEST_RAW_TTL_S` | 600 | Снимок запроса до завершения |
