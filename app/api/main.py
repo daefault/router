@@ -1,55 +1,38 @@
-"""Минимальный API Router по K1 + лимиты и таймауты (каркас сервиса).
+"""Router API: приём K1, повторы, лимиты, статус и готовность."""
 
-Состав:
-  POST /v1/requests           - приём запроса, очередь Redis (задача 5, каркас)
-  GET  /v1/requests/{id}      - статус и результат (K1)
-  GET  /healthz, GET /readyz  - проверка "сервис жив" (задача 1)
-
-ВНИМАНИЕ по объёму: это каркас, включённый в репозиторий Денисова потому, что
-критерии задач 7 и 10 (клиент DLP в воркере; 413/429/TIMEOUT) нельзя проверить
-без API и очереди. Полная реализация "Приём запроса и очередь" - задача 5
-(Мальцев): расширенная проверка полей, повтор без дубля, авторизация. Здесь
-только минимальная защита от дубля request_id (409) и временная привязка
-владельца через служебный заголовок X-User-Id (предложение Router на S1).
-
-Лимиты (задача 10): слишком большой запрос -> 413 REQUEST_TOO_LARGE,
-переполненная очередь -> 429 QUEUE_FULL. Зависшая задача -> failed с кодом
-TIMEOUT (см. app/worker/pipeline.py).
-
-Клиент Redis создаётся лениво (redis-py подключается при первой команде),
-поэтому приложение одинаково работает под uvicorn и в TestClient.
-Точка входа uvicorn - app.api.asgi:app.
-"""
 from __future__ import annotations
 
 import datetime as dt
+import json
 import logging
-from typing import Optional
+import time
+from collections.abc import AsyncIterator, Callable
+from contextlib import asynccontextmanager
+from typing import Any
 
+import httpx
 from fastapi import FastAPI, Request
-from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
+from pydantic import ValidationError
+from starlette.concurrency import run_in_threadpool
 
 from .. import storage
 from ..config import Settings
 from ..redis_client import make_redis_client
-from .schemas import CreateRequest
+from .schemas import SubmitRequest
 
 log = logging.getLogger(__name__)
 
-# Документация кодов K1 в OpenAPI (черновые коды см. README): обработчики
-# возвращают JSONResponse напрямую, поэтому коды заданы явно - для Swagger UI.
-_CREATE_RESPONSES = {
-    "202": {"description": "Запрос принят в очередь: {request_id, status: pending}"},
-    "409": {"description": "REQUEST_ID_CONFLICT - request_id уже занят с другим текстом"},
-    "413": {"description": "REQUEST_TOO_LARGE - текст + история больше MAX_TEXT_BYTES (задача 10)"},
-    "429": {"description": "QUEUE_FULL - длина очереди >= MAX_QUEUE_LENGTH (задача 10)"},
-    "422": {"description": "INVALID_REQUEST - поля не прошли проверку схемы (значения полей не возвращаются)"},
-}
-
-_STATUS_RESPONSES = {
-    "200": {"description": "Статус: pending | blocked (reason_code) | failed (error) | done (после задачи 9)"},
-    "404": {"description": "REQUEST_NOT_FOUND - несуществующий или чужой request_id (не раскрываем существование)"},
+_ERROR_MESSAGES = {
+    "UNAUTHORIZED": "Unauthorized",
+    "NOT_FOUND": "Request not found",
+    "CONFLICT": "Request already exists with different content",
+    "RESULT_EXPIRED": "Request result expired",
+    "INVALID_REQUEST": "Invalid request",
+    "REQUEST_TOO_LARGE": "Request is too large",
+    "QUEUE_FULL": "Request queue is full",
+    "MODEL_FORBIDDEN": "Model is not allowed",
+    "SERVICE_UNAVAILABLE": "Service is not ready",
 }
 
 
@@ -57,14 +40,96 @@ def _utcnow_iso() -> str:
     return dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
-def _error(status_code: int, code: str, message: str) -> JSONResponse:
-    return JSONResponse(status_code=status_code, content={"error": {"code": code, "message": message}})
+def _error(
+    status_code: int,
+    code: str,
+    message: str | None = None,
+    *,
+    headers: dict[str, str] | None = None,
+) -> JSONResponse:
+    return JSONResponse(
+        status_code=status_code,
+        content={"error": {"code": code, "message": message or _ERROR_MESSAGES[code]}},
+        headers=headers,
+    )
+
+
+def _owner(request: Request) -> str | None:
+    value = request.headers.get("x-user-id", "")
+    if 1 <= len(value) <= 128:
+        return value
+    return None
+
+
+def _verify_value(settings: Settings) -> bool | str:
+    if not settings.dlp_verify:
+        return False
+    if settings.dlp_ca_file is not None:
+        return str(settings.dlp_ca_file)
+    return True
+
+
+def _text_bytes(data: object) -> int:
+    if not isinstance(data, dict):
+        return 0
+    total = 0
+    text = data.get("text")
+    if isinstance(text, str):
+        total += len(text.encode("utf-8"))
+    context = data.get("context")
+    if isinstance(context, list):
+        for item in context:
+            if isinstance(item, dict) and isinstance(item.get("content"), str):
+                total += len(item["content"].encode("utf-8"))
+    attachments = data.get("attachments")
+    if isinstance(attachments, list):
+        for item in attachments:
+            if isinstance(item, dict) and isinstance(item.get("text"), str):
+                total += len(item["text"].encode("utf-8"))
+    return total
+
+
+def _is_expired(record: dict[str, Any]) -> bool:
+    if record.get("status") not in ("done", "blocked", "failed"):
+        return False
+    expires_at = record.get("result_expires_at")
+    return isinstance(expires_at, int | float) and time.time() >= float(expires_at)
+
+
+def _state_body(record: dict[str, Any]) -> dict[str, Any]:
+    status = record.get("status", "pending")
+    body: dict[str, Any] = {
+        "request_id": record["request_id"],
+        "chat_id": record.get("chat_id", ""),
+        "status": status,
+    }
+    if status == "blocked":
+        body["reason_code"] = record.get("reason_code", "DLP_POLICY")
+    elif status == "failed":
+        body["error"] = record.get(
+            "error",
+            {"code": "INTERNAL_ERROR", "message": "Request could not be processed"},
+        )
+    elif status == "done":
+        body["answer"] = record.get("answer", "")
+        body["model_id"] = record.get("model_id", "")
+        body["usage"] = record.get("usage", {"input_tokens": None, "output_tokens": None})
+    return body
+
+
+def _state_response(record: dict[str, Any], status_code: int = 200) -> JSONResponse:
+    return JSONResponse(
+        status_code=status_code,
+        content=_state_body(record),
+        headers={"Cache-Control": "no-store"},
+    )
 
 
 def create_app(
-    settings: Optional[Settings] = None,
-    redis_client=None,
+    settings: Settings | None = None,
+    redis_client: Any = None,
     configure_logging: bool = True,
+    dlp_ready: Callable[[], bool] | None = None,
 ) -> FastAPI:
     settings = settings or Settings.from_env()
     if configure_logging:
@@ -72,116 +137,201 @@ def create_app(
 
         setup_logging(settings.log_level)
 
+    @asynccontextmanager
+    async def lifespan(application: FastAPI) -> AsyncIterator[None]:
+        yield
+        http: httpx.Client | None = application.state.dlp_http
+        if http is not None:
+            http.close()
+
     app = FastAPI(
-        title="Router API (S1)",
-        version="0.1.0",
-        description="Минимальный каркас K1: POST/GET /v1/requests, health, лимиты 413/429",
+        title="Router API",
+        version="0.5.0",
+        description="Router K1: POST/GET /v1/requests, health/readiness",
+        lifespan=lifespan,
     )
     app.state.settings = settings
     app.state.redis_injected = redis_client is not None
-    app.state.redis = redis_client if redis_client is not None else make_redis_client(settings.redis_url)
-    log.info(
-        "router api configured dlp_base_url=%s queue=%s",
-        settings.dlp_base_url,
-        settings.queue_key,
+    app.state.redis = (
+        redis_client if redis_client is not None else make_redis_client(settings.redis_url)
     )
-
-    @app.exception_handler(RequestValidationError)
-    async def _validation_handler(request: Request, exc: RequestValidationError) -> JSONResponse:
-        # Не включаем значения полей в ответ: секреты в тексте ошибок запрещены (K1).
-        locs = "; ".join(".".join(str(p) for p in err.get("loc", [])) for err in exc.errors()[:5])
-        return _error(422, "INVALID_REQUEST", f"Invalid request fields: {locs}")
-
-    @app.post("/v1/requests", status_code=202, openapi_extra={"responses": _CREATE_RESPONSES})
-    def create_request(payload: CreateRequest, request: Request) -> JSONResponse:
-        st: Settings = request.app.state.settings
-        client = request.app.state.redis
-        owner = request.headers.get("X-User-Id", "")
-
-        # Лимит размера: текст + вся история диалога (задача 10, 413).
-        total_bytes = len(payload.text.encode("utf-8")) + sum(
-            len(m.content.encode("utf-8")) for m in payload.context
+    app.state.dlp_ready = dlp_ready
+    app.state.dlp_http = None
+    if dlp_ready is None:
+        app.state.dlp_http = httpx.Client(
+            base_url=settings.dlp_base_url.rstrip("/"),
+            timeout=settings.dlp_ready_timeout_s,
+            verify=_verify_value(settings),
         )
-        if total_bytes > st.max_text_bytes:
-            return _error(413, "REQUEST_TOO_LARGE", "Request text is too large")
+    log.info("router api configured queue=%s", settings.queue_key)
 
-        # Минимальная защита от дубля request_id (полный повтор без дубля - задача 8).
-        existing = storage.get_request(client, payload.request_id)
-        if existing is not None:
-            if existing.get("text_sha") == storage.text_sha(payload.text) and existing.get("owner", "") == owner:
-                log.info(
-                    "request repeat accepted request_id=%s status=%s",
-                    payload.request_id,
-                    existing.get("status"),
-                )
-                return JSONResponse(
-                    status_code=202,
-                    content={"request_id": payload.request_id, "status": existing.get("status", "pending")},
-                )
-            return _error(409, "REQUEST_ID_CONFLICT", "request_id already used with different content")
+    def dlp_is_ready() -> bool:
+        if app.state.dlp_ready is not None:
+            return bool(app.state.dlp_ready())
+        http: httpx.Client | None = app.state.dlp_http
+        if http is None:
+            return False
+        try:
+            return http.get("/health/ready").status_code == 200
+        except httpx.HTTPError:
+            return False
 
-        # Лимит очереди (задача 10, 429).
-        if storage.queue_length(client) >= st.max_queue_length:
-            return _error(429, "QUEUE_FULL", "Request queue is full")
+    def redis_is_ready() -> bool:
+        try:
+            app.state.redis.ping()
+            return True
+        except Exception:
+            return False
 
+    def handle_create(data: object, owner: str) -> JSONResponse:
+        s: Settings = app.state.settings
+        client = app.state.redis
+
+        try:
+            payload = SubmitRequest.model_validate(data)
+        except ValidationError:
+            return _error(422, "INVALID_REQUEST")
+
+        snapshot = payload.model_dump(mode="json")
+        fingerprint = storage.request_fingerprint(snapshot, s.router_hmac_key)
+        request_id = payload.request_id
+
+        try:
+            dedupe = storage.get_fingerprint(client, request_id)
+            record = storage.get_request(client, request_id)
+        except Exception:
+            return _error(503, "SERVICE_UNAVAILABLE")
+
+        if dedupe is not None:
+            if dedupe.get("owner") != owner:
+                return _error(404, "NOT_FOUND")
+            if dedupe.get("fingerprint") != fingerprint:
+                return _error(409, "CONFLICT")
+            if record is None or _is_expired(record):
+                return _error(410, "RESULT_EXPIRED")
+            return _state_response(record)
+        if record is not None:
+            # Запись без отпечатка возможна только у старой операции.
+            if record.get("owner") != owner:
+                return _error(404, "NOT_FOUND")
+            if _is_expired(record):
+                return _error(410, "RESULT_EXPIRED")
+            return _state_response(record)
+
+        if not payload.allowed_model_ids:
+            return _error(422, "MODEL_FORBIDDEN")
+        preference = payload.model_preference
+        if preference.mode == "required" and preference.model_id not in payload.allowed_model_ids:
+            return _error(422, "MODEL_FORBIDDEN")
+
+        try:
+            queue_length = storage.queue_length(client, s.queue_key)
+        except Exception:
+            return _error(503, "SERVICE_UNAVAILABLE")
+        if queue_length >= s.max_queue_length:
+            return _error(429, "QUEUE_FULL")
+
+        if not dlp_is_ready():
+            return _error(503, "SERVICE_UNAVAILABLE")
+
+        now_iso = _utcnow_iso()
         record = storage.new_record(
-            request_id=payload.request_id,
+            request_id=request_id,
             chat_id=payload.chat_id,
             owner=owner,
             text=payload.text,
-            context=[m.model_dump() for m in payload.context],
-            model_preference=payload.model_preference.model_dump(),
-            now_iso=_utcnow_iso(),
+            context=[item.model_dump(mode="json") for item in payload.context],
+            attachments=[item.model_dump(mode="json") for item in payload.attachments],
+            model_preference=preference.model_dump(mode="json"),
+            allowed_model_ids=list(payload.allowed_model_ids),
+            fingerprint=fingerprint,
+            now_iso=now_iso,
         )
-        storage.save_request(client, record, st.request_raw_ttl_s)
-        storage.enqueue(client, payload.request_id)
-        log.info(
-            "request accepted request_id=%s chat_id=%s bytes=%d context_msgs=%d owner_set=%s",
-            payload.request_id,
-            payload.chat_id,
-            total_bytes,
-            len(payload.context),
-            bool(owner),
-        )
-        return JSONResponse(status_code=202, content={"request_id": payload.request_id, "status": "pending"})
-
-    @app.get("/v1/requests/{request_id}", openapi_extra={"responses": _STATUS_RESPONSES})
-    def get_request(request_id: str, request: Request) -> JSONResponse:
-        client = request.app.state.redis
-        record = storage.get_request(client, request_id)
-        # Чужой или несуществующий запрос -> одна и та же 404 (не раскрываем существование).
-        owner = record.get("owner", "") if record else ""
-        header_owner = request.headers.get("X-User-Id", "")
-        if record is None or (owner and header_owner != owner):
-            return _error(404, "REQUEST_NOT_FOUND", "Request not found")
-
-        status = record.get("status", "pending")
-        body: dict = {"request_id": request_id, "status": status}
-        if status == "blocked":
-            body["reason_code"] = record.get("reason_code", "DLP_POLICY")
-        elif status == "failed":
-            body["error"] = record.get("error", {"code": "INTERNAL_ERROR", "message": "Unknown failure"})
-        elif status == "done":
-            # Появится после реализации этапа модели (задача 9, Ходаков).
-            body.update(
-                {
-                    "answer": record.get("answer"),
-                    "model_id": record.get("model_id"),
-                    "usage": record.get("usage"),
-                }
+        try:
+            storage.create_operation(
+                client,
+                record,
+                {"owner": owner, "fingerprint": fingerprint},
+                queue_key=s.queue_key,
+                request_ttl_s=s.request_raw_ttl_s,
+                replay_ttl_s=s.replay_ttl_s,
             )
-        return JSONResponse(status_code=200, content=body)
+        except Exception:
+            return _error(503, "SERVICE_UNAVAILABLE")
 
-    @app.get("/healthz")
-    def healthz() -> dict:
+        log.info("request accepted request_id=%s status=pending", request_id)
+        return _state_response(
+            {"request_id": request_id, "chat_id": payload.chat_id, "status": "pending"}, 202
+        )
+
+    @app.post("/v1/requests", status_code=202)
+    async def create_request(request: Request) -> JSONResponse:
+        owner = _owner(request)
+        if owner is None:
+            return _error(401, "UNAUTHORIZED")
+        s: Settings = request.app.state.settings
+
+        content_length = request.headers.get("content-length")
+        if content_length is not None:
+            try:
+                if int(content_length) > s.max_body_bytes:
+                    return _error(413, "REQUEST_TOO_LARGE")
+            except ValueError:
+                pass
+
+        raw = await request.body()
+        if len(raw) > s.max_body_bytes:
+            return _error(413, "REQUEST_TOO_LARGE")
+        try:
+            data = json.loads(raw)
+        except (UnicodeDecodeError, ValueError):
+            return _error(400, "INVALID_REQUEST")
+        if _text_bytes(data) > s.max_text_bytes:
+            return _error(413, "REQUEST_TOO_LARGE")
+        return await run_in_threadpool(handle_create, data, owner)
+
+    @app.get("/v1/requests/{request_id}")
+    def get_request(request_id: str, request: Request) -> JSONResponse:
+        owner = _owner(request)
+        if owner is None:
+            return _error(401, "UNAUTHORIZED", headers={"Cache-Control": "no-store"})
+        try:
+            record = storage.get_request(request.app.state.redis, request_id)
+            dedupe = storage.get_fingerprint(request.app.state.redis, request_id)
+        except Exception:
+            return _error(
+                503,
+                "SERVICE_UNAVAILABLE",
+                headers={"Cache-Control": "no-store"},
+            )
+        if record is not None:
+            if record.get("owner") != owner:
+                return _error(404, "NOT_FOUND", headers={"Cache-Control": "no-store"})
+            if _is_expired(record):
+                return _error(410, "RESULT_EXPIRED", headers={"Cache-Control": "no-store"})
+            return _state_response(record)
+        if dedupe is not None and dedupe.get("owner") == owner:
+            return _error(410, "RESULT_EXPIRED", headers={"Cache-Control": "no-store"})
+        return _error(404, "NOT_FOUND", headers={"Cache-Control": "no-store"})
+
+    @app.get("/health/live")
+    def health_live() -> dict[str, str]:
         return {"status": "ok"}
 
-    @app.get("/readyz", openapi_extra={"responses": {"200": {"description": "Redis доступен"}, "503": {"description": "redis_unavailable"}}})
-    def readyz(request: Request) -> JSONResponse:
-        try:
-            request.app.state.redis.ping()
-        except Exception:
-            return JSONResponse(status_code=503, content={"status": "redis_unavailable"})
-        return JSONResponse(status_code=200, content={"status": "ready"})
+    @app.get("/healthz")
+    def healthz() -> dict[str, str]:
+        """Синоним /health/live; удаляется при консолидации."""
+        return {"status": "ok"}
+
+    @app.get("/health/ready")
+    def health_ready() -> JSONResponse:
+        if redis_is_ready() and dlp_is_ready():
+            return JSONResponse(status_code=200, content={"status": "ok"})
+        return JSONResponse(status_code=503, content={"status": "unavailable"})
+
+    @app.get("/readyz")
+    def readyz() -> JSONResponse:
+        """Синоним /health/ready; удаляется при консолидации."""
+        return health_ready()
 
     return app

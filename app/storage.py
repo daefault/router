@@ -1,18 +1,23 @@
-"""Хранение запросов и очередь в Redis.
+"""Хранение запросов, отпечатков и очереди в Redis.
 
 Ключи:
-  router:queue          - очередь request_id на обработку (LPUSH / BRPOP)
-  router:req:{id}       - JSON-запись запроса: статусы, результат (K1)
-  router:req:{id}:map   - карта замен (placeholder_map) для будущего
-                          восстановления ответа (RT05). Никогда не возвращается
-                          по K1 и не попадает в логи (правило K2, пункт 3).
+  router:queue                 - очередь request_id (LPUSH / BRPOP)
+  router:req:{id}              - запись запроса и результат
+  router:req:{id}:fingerprint  - владелец и HMAC-отпечаток, живёт 24 часа
+
+Текст хранится только в записи запроса и очищается при завершении операции.
+Отпечаток не содержит текста.
 """
+
 from __future__ import annotations
 
 import hashlib
+import hmac
 import json
 import logging
-from typing import Callable
+import time
+from collections.abc import Callable
+from typing import Any
 
 from redis.exceptions import WatchError
 
@@ -20,42 +25,55 @@ log = logging.getLogger(__name__)
 
 QUEUE_KEY = "router:queue"
 
-# Черновые коды failed для K1. Список кодов не утверждён (Router_contracts 0.2:
-# "Коды в примерах условные, список кодов ещё не утверждён"). Финальную таблицу
-# утверждает Мальцев с архитектором.
-CODE_TIMEOUT = "TIMEOUT"
-
 
 def request_key(request_id: str) -> str:
     return f"router:req:{request_id}"
 
 
-def map_key(request_id: str) -> str:
-    return f"router:req:{request_id}:map"
+def fingerprint_key(request_id: str) -> str:
+    return f"router:req:{request_id}:fingerprint"
 
 
-def text_sha(text: str) -> str:
-    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+def canonical_snapshot(payload: dict[str, Any]) -> str:
+    return json.dumps(
+        payload,
+        ensure_ascii=False,
+        sort_keys=True,
+        separators=(",", ":"),
+    )
+
+
+def request_fingerprint(payload: dict[str, Any], hmac_key: str) -> str:
+    return hmac.new(
+        hmac_key.encode("utf-8"),
+        canonical_snapshot(payload).encode("utf-8"),
+        hashlib.sha256,
+    ).hexdigest()
 
 
 def new_record(
+    *,
     request_id: str,
     chat_id: str,
     owner: str,
     text: str,
-    context: list[dict],
-    model_preference: dict,
+    context: list[dict[str, Any]],
+    attachments: list[dict[str, Any]],
+    model_preference: dict[str, Any],
+    allowed_model_ids: list[str],
+    fingerprint: str,
     now_iso: str,
-) -> dict:
-    """Запись запроса для Redis. Сырой текст хранится не дольше REQUEST_RAW_TTL_S."""
+) -> dict[str, Any]:
     return {
         "request_id": request_id,
         "chat_id": chat_id,
         "owner": owner,
         "text": text,
         "context": context,
+        "attachments": attachments,
         "model_preference": model_preference,
-        "text_sha": text_sha(text),
+        "allowed_model_ids": allowed_model_ids,
+        "fingerprint": fingerprint,
         "status": "pending",
         "stage": None,
         "created_at": now_iso,
@@ -63,7 +81,7 @@ def new_record(
     }
 
 
-def save_request(client, record: dict, ttl_s: int) -> None:
+def save_request(client: Any, record: dict[str, Any], ttl_s: int) -> None:
     client.set(
         request_key(record["request_id"]),
         json.dumps(record, ensure_ascii=False),
@@ -71,19 +89,38 @@ def save_request(client, record: dict, ttl_s: int) -> None:
     )
 
 
-def get_request(client, request_id: str) -> dict | None:
+def get_request(client: Any, request_id: str) -> dict[str, Any] | None:
     raw = client.get(request_key(request_id))
     return json.loads(raw) if raw else None
 
 
-def update_request(
-    client,
+def save_fingerprint(
+    client: Any,
     request_id: str,
-    mutate: Callable[[dict], None],
+    owner: str,
+    fingerprint: str,
+    ttl_s: int,
+) -> None:
+    client.set(
+        fingerprint_key(request_id),
+        json.dumps({"owner": owner, "fingerprint": fingerprint}, ensure_ascii=False),
+        ex=ttl_s,
+    )
+
+
+def get_fingerprint(client: Any, request_id: str) -> dict[str, Any] | None:
+    raw = client.get(fingerprint_key(request_id))
+    return json.loads(raw) if raw else None
+
+
+def update_request(
+    client: Any,
+    request_id: str,
+    mutate: Callable[[dict[str, Any]], None],
     ttl_s: int,
     retries: int = 5,
-) -> dict | None:
-    """Атомарное обновление записи (WATCH/MULTI), чтобы API и воркер не затирали друг друга."""
+) -> dict[str, Any] | None:
+    """Атомарное обновление записи через WATCH/MULTI."""
     key = request_key(request_id)
     for _ in range(retries):
         with client.pipeline() as pipe:
@@ -101,25 +138,42 @@ def update_request(
                 return record
             except WatchError:
                 continue
-    raise RuntimeError(f"Не удалось обновить запись {request_id}: высокая конкуренция записей")
+    raise RuntimeError(f"Не удалось обновить запись {request_id}: высокая конкуренция")
 
 
-def save_map(client, request_id: str, map_data: dict, ttl_s: int) -> None:
-    client.set(map_key(request_id), json.dumps(map_data, ensure_ascii=False), ex=ttl_s)
+def enqueue(client: Any, request_id: str, queue_key: str = QUEUE_KEY) -> None:
+    client.lpush(queue_key, request_id)
 
 
-def get_map(client, request_id: str) -> dict | None:
-    raw = client.get(map_key(request_id))
-    return json.loads(raw) if raw else None
+def queue_length(client: Any, queue_key: str = QUEUE_KEY) -> int:
+    return int(client.llen(queue_key))
 
 
-def delete_map(client, request_id: str) -> None:
-    client.delete(map_key(request_id))
+def create_operation(
+    client: Any,
+    record: dict[str, Any],
+    fingerprint: dict[str, Any],
+    *,
+    queue_key: str,
+    request_ttl_s: int,
+    replay_ttl_s: int,
+) -> None:
+    """Пишет снимок, отпечаток и задачу одной транзакцией Redis."""
+    request_id = record["request_id"]
+    pipe = client.pipeline(transaction=True)
+    pipe.set(
+        request_key(request_id),
+        json.dumps(record, ensure_ascii=False),
+        ex=request_ttl_s,
+    )
+    pipe.set(
+        fingerprint_key(request_id),
+        json.dumps(fingerprint, ensure_ascii=False),
+        ex=replay_ttl_s,
+    )
+    pipe.lpush(queue_key, request_id)
+    pipe.execute()
 
 
-def enqueue(client, request_id: str) -> None:
-    client.lpush(QUEUE_KEY, request_id)
-
-
-def queue_length(client) -> int:
-    return client.llen(QUEUE_KEY)
+def terminal_timestamp() -> int:
+    return int(time.time())
