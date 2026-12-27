@@ -87,6 +87,112 @@ REDIS_TEST_URL=redis://localhost:6379/15 poetry run pytest -q tests/test_integra
 Без `REDIS_TEST_URL` интеграционный тест пропускается; unit-тесты работают на
 подделке Redis и подменённых HTTP-ответах.
 
+## Стенд
+
+Стенд поднимает Router за nginx с TLS-терминацией, отдельные Redis для
+временных данных и постоянного состояния, а также общий Redis событий с ACL.
+Публикация событий в эту карточку не входит: готовятся доступ и права.
+
+### Что делает человек
+
+1. **ВМ и сеть.** Ubuntu Server 24.04, 4 CPU, 4 ГБ RAM, 50 ГБ диска. Открыты
+   80/443 для входа ЛК и 6380 для общего Redis. Доступ к 6380 ограничьте
+   сетью Router и администраторов. Установите Docker Engine и Compose plugin.
+2. **Имена и сертификаты.** Имя Router должно разрешаться в адрес ВМ. Положите
+   в каталог `infra/stand/certs` (имя каталога задаёт `STAND_TLS_DIR`):
+   - `router.crt` и `router.key` — серверный сертификат для HTTPS, CN/SAN
+     совпадает с именем Router; в `router.crt` включите цепочку CA;
+   - `ca.crt`, `redis.crt`, `redis.key` — CA и серверный сертификат для
+     локального общего Redis с TLS на 6380; SAN сертификата должен включать
+     `redis-events` и `localhost`.
+   Настоящие сертификаты и ключи в Git не хранятся.
+3. **Учётные записи и секреты.** Скопируйте `.env.example` в `.env` и заполните
+   `ROUTER_K1_SERVICE_TOKEN`, `ROUTER_HMAC_KEY`, `DLP_BASE_URL`, `DLP_TOKEN`,
+   (при необходимости `DLP_CA_FILE`), `REDIS_EVENTS_URL`. Пароль в URL должен
+   совпадать с паролем учётной записи Router в ACL.
+4. **ACL общего Redis.** Для локального стенда скопируйте
+   `infra/stand/redis/users.acl.example` в `infra/stand/redis/users.acl` и
+   замените `CHANGE_ME`. Пароль можно хранить как SHA-256-хеш с префиксом `#`.
+   Файл не коммитится. Владелец реального общего Redis переносит в свой ACL
+   запись `user router ...` (и при необходимости `user default off`), не
+   заменяя остальных пользователей.
+5. **DLP.** Отдельного сервиса DLP в этом compose нет. Активный `app.main`
+   сейчас использует заглушку DLP и in-memory очередь; `DLP_BASE_URL` и
+   `DLP_TOKEN` нужны отдельному worker и будущему подключению реальной DLP.
+   Заполните их по `.env.example`.
+
+### Запуск
+
+```bash
+cp .env.example .env
+# заполнить .env, положить сертификаты и users.acl
+
+docker compose -f docker-compose.stand.yml up -d --build
+docker compose -f docker-compose.stand.yml ps
+curl -fsS https://<имя-router>/health/live
+```
+
+HTTPS-адрес: `https://<имя-router>/`. Ответ `{"status":"ok"}` на
+`/health/live` подтверждает, что Router открывается через TLS-прокси.
+`/health/ready` в текущем контуре тоже отвечает `200`; его зависимость от
+реальной DLP появится вместе с карточкой подключения DLP.
+
+Остановка: `docker compose -f docker-compose.stand.yml down`. Тома
+`redis-durable-data` и `redis-events-data` сохраняются; для их удаления
+добавьте `-v`.
+
+### Переменные стенда
+
+| Переменная | Назначение |
+|---|---|
+| `REDIS_URL` | Текущий контур читает это имя; в стенде указывает на `redis-ephemeral` |
+| `REDIS_EPHEMERAL_URL` | Временный Redis: снимки и ответы, без записи на диск |
+| `REDIS_DURABLE_URL` | Постоянный Redis: очередь, состояния, отпечатки, журнал |
+| `REDIS_EVENTS_URL` | Общий Redis событий, TLS на 6380, учётная запись Router только `XADD` |
+| `REDIS_EVENTS_CA_FILE` | CA для `scripts/check_redis_acl.sh` |
+| `REDIS_EVENTS_ACL_FILE` | Путь к `users.acl` (по умолчанию `infra/stand/redis/users.acl`) |
+| `STAND_TLS_DIR` | Каталог с сертификатами на хосте |
+| `ROUTER_TLS_CERT_FILE`, `ROUTER_TLS_KEY_FILE` | Имена файлов сертификата и ключа nginx |
+| `REDIS_EVENTS_TLS_CERT_FILE`, `REDIS_EVENTS_TLS_KEY_FILE`, `REDIS_EVENTS_TLS_CA_FILE` | Имена файлов TLS общего Redis |
+| `ROUTER_K1_SERVICE_TOKEN`, `ROUTER_HMAC_KEY`, `DLP_BASE_URL`, `DLP_TOKEN`, `DLP_CA_FILE` | Секреты и адрес DLP |
+
+Пути к сертификатам nginx берёт из переменных `TLS_CERT_PATH` и
+`TLS_KEY_PATH`; compose подставляет их из `ROUTER_TLS_CERT_FILE` и
+`ROUTER_TLS_KEY_FILE`. Остальные лимиты и таймауты описаны в `.env.example`.
+
+### Проверка прав общего Redis
+
+Скрипт подключается учётной записью Router, добавляет синтетическую запись
+`XADD`, затем пытается выполнить `XREAD`, `XRANGE` и `XLEN`. Он печатает оба
+результата и возвращает ненулевой код, если `XADD` не прошёл или чтение не
+запрещено. Запись остаётся в потоке: запускайте скрипт на стенде или тесте, не
+на рабочем потоке событий.
+
+Для локального общего Redis из compose:
+
+```bash
+export REDIS_EVENTS_URL='rediss://router:<пароль>@localhost:6380/0'
+export REDIS_EVENTS_CA_FILE=./infra/stand/certs/ca.crt
+scripts/check_redis_acl.sh
+```
+
+Для реального общего Redis укажите его адрес и CA. Нужен `redis-cli` с
+поддержкой TLS. Ожидаемый результат: `XADD: PASS`, отказ `NOPERM` для
+`XREAD`/`XRANGE`/`XLEN`, `RESULT: PASS` и код возврата 0.
+
+### Чек-лист приёмки карточки №24
+
+- [ ] `https://<имя-router>/health/live` открывается по HTTPS и отвечает
+      `{"status":"ok"}`; сертификат выдан на имя Router.
+- [ ] `scripts/check_redis_acl.sh` под учётной записью Router печатает
+      `XADD: PASS`.
+- [ ] Попытки чтения потока (`XREAD`, `XRANGE`, `XLEN`) получают отказ
+      `NOPERM`, скрипт печатает `RESULT: PASS`.
+- [ ] Сертификаты, ключи, `.env` и `infra/stand/redis/users.acl` отсутствуют
+      в Git и в образе.
+- [ ] Для реального общего Redis его владелец применил ACL: Router разрешён
+      только `XADD` в `gateway:events:v2`.
+
 ## Настройки
 
 Все значения читаются из окружения; пример — `.env.example`.
