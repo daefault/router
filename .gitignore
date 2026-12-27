@@ -11,6 +11,12 @@ venv/
 .mypy_cache/
 .ruff_cache/
 *.egg-info/
+.tools/
+.uv-cache/
+.poetry-cache/
+.poetry-config/
+uv.zip
+pytest-cache-files-*/
 
 # IDE
 .idea/

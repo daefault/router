@@ -1,0 +1,17 @@
+.git
+.gitignore
+.env
+.venv
+venv
+.tools
+.uv-cache
+.poetry-cache
+.poetry-config
+.mypy_cache
+.ruff_cache
+.pytest_cache
+__pycache__
+*.pyc
+uv.zip
+pytest-cache-files-*
+tests
