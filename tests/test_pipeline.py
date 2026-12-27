@@ -5,6 +5,8 @@ from __future__ import annotations
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
+import pytest
+
 from app import storage
 from app.config import Settings
 from app.worker.dlp_client import DlpClientError, DlpResult
@@ -117,6 +119,7 @@ def test_block_finishes_with_dlp_policy(fake_redis: FakeRedis, settings: Setting
     assert record is not None
     assert record["status"] == "blocked"
     assert record["reason_code"] == "DLP_POLICY"
+    assert record["stage"] is None
     assert record["text"] == ""
     assert "result_expires_at" in record
 
@@ -138,6 +141,30 @@ def test_dlp_timeout_finishes_failed_and_clears_text(
     assert record["text"] == ""
     assert record["context"] == []
     assert record["attachments"] == []
+
+
+@pytest.mark.parametrize(
+    "code",
+    ["DLP_UNAVAILABLE", "DLP_INVALID_RESPONSE", "DLP_TIMEOUT", "DLP_EXPIRED"],
+)
+def test_dlp_failure_matrix_never_reaches_ready_for_model(
+    fake_redis: FakeRedis,
+    settings: Settings,
+    code: str,
+) -> None:
+    seed_record(fake_redis, settings)
+    dlp = FakeDlp(error=DlpClientError(code, "synthetic DLP failure"))
+    process_request(fake_redis, dlp, settings, REQUEST_ID)  # type: ignore[arg-type]
+    record = storage.get_request(fake_redis, REQUEST_ID)
+    assert record is not None
+    assert record["status"] == "failed"
+    assert record["error"] == {
+        "code": code,
+        "message": "Request could not be processed",
+    }
+    assert record["stage"] is None
+    assert record["stage"] != "ready_for_model"
+    assert dlp.calls == 1
 
 
 def test_ready_for_model_is_not_processed_twice(fake_redis: FakeRedis, settings: Settings) -> None:
