@@ -3,6 +3,10 @@
 *.env
 !.env.example
 
+# Стенд: сертификаты и реальный ACL общего Redis
+infra/stand/certs/
+infra/stand/redis/users.acl
+
 # Python
 __pycache__/
 *.py[cod]
