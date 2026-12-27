@@ -11,6 +11,10 @@ from typing import Annotated, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
+from ..config import Settings
+
+_LIMITS = Settings()
+
 UUID4 = r"^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"
 RequestId = Annotated[str, Field(pattern=UUID4)]
 OpaqueId = Annotated[str, Field(min_length=1, max_length=128)]
@@ -45,8 +49,12 @@ class SubmitRequest(Strict):
     request_id: RequestId
     chat_id: OpaqueId
     text: str
-    context: Annotated[list[Message], Field(max_length=20)] = Field(default_factory=list)
-    attachments: Annotated[list[Attachment], Field(max_length=4)] = Field(default_factory=list)
+    context: Annotated[list[Message], Field(max_length=_LIMITS.max_context_messages)] = Field(
+        default_factory=list
+    )
+    attachments: Annotated[list[Attachment], Field(max_length=_LIMITS.max_attachments)] = Field(
+        default_factory=list
+    )
     model_preference: Annotated[AutoModel | RequiredModel, Field(discriminator="mode")] = Field(
         default_factory=AutoModel
     )

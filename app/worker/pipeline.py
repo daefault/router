@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import logging
 import time
+from datetime import datetime
 from typing import Any
 
 from .. import storage
@@ -73,6 +74,32 @@ def _finish_blocked(
     return record
 
 
+def _created_at_ts(record: dict[str, Any]) -> float | None:
+    raw = record.get("created_at")
+    if not isinstance(raw, str):
+        return None
+    try:
+        return datetime.fromisoformat(raw.replace("Z", "+00:00")).timestamp()
+    except ValueError:
+        return None
+
+
+def _timed_out(
+    record: dict[str, Any],
+    settings: Settings,
+    now: float,
+    *,
+    check_queue_wait: bool,
+) -> bool:
+    created_at = _created_at_ts(record)
+    if created_at is None:
+        return False
+    age = now - created_at
+    if check_queue_wait and age > settings.queue_wait_timeout_s:
+        return True
+    return age > settings.operation_deadline_s
+
+
 def _apply_result(record: dict[str, Any], result: DlpResult) -> None:
     fragments = {item.id: item.text for item in result.fragments}
     masked_text = fragments.get("m", record.get("text", ""))
@@ -103,6 +130,9 @@ def process_request(
         )
         return record
 
+    if _timed_out(record, settings, time.time(), check_queue_wait=True):
+        return _finish_failed(client, settings, request_id, "TIMEOUT")
+
     package = build_package(record)
     try:
         result = dlp.check(package)
@@ -115,6 +145,9 @@ def process_request(
             type(exc).__name__,
         )
         return _finish_failed(client, settings, request_id, "INTERNAL_ERROR")
+
+    if _timed_out(record, settings, time.time(), check_queue_wait=False):
+        return _finish_failed(client, settings, request_id, "TIMEOUT")
 
     if result.verdict == "block":
         return _finish_blocked(client, settings, request_id, result)
