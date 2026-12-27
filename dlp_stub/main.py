@@ -1,26 +1,19 @@
-"""Заглушка DLP по контракту K2 v1.1.0 (Router_contracts 0.2) - задача 3 спринта S1.
+"""Заглушка DLP по interop K2 1.0.0.
 
 Методы:
-  POST /v1/mask            -> 202 {"task_id","status":"pending"}; повтор того же
-                              task_id с тем же текстом -> 200 текущее состояние
-                              (кандидат RFC-K2-001); другой текст -> 409 TASK_ID_CONFLICT
-  GET  /v1/mask/{task_id}  -> 200 pending | done (вердикт allow/mask/block) | failed;
-                              404 TASK_NOT_FOUND; 410 TASK_EXPIRED
+  POST /interop/v1/check                  -> 200 done или 202 pending
+  GET  /interop/v1/check/{request_id}     -> 200 pending | done | failed
+  GET  /health/ready                      -> 200 или 503
 
-Ошибки K2 v1.1.0: 400 INVALID_REQUEST, 404 TASK_NOT_FOUND, 409 TASK_ID_CONFLICT,
-410 TASK_EXPIRED, 413 TEXT_TOO_LARGE, 415 UNSUPPORTED_MEDIA_TYPE,
-422 VALIDATION_ERROR, 500 INTERNAL_ERROR, 503 DLP_UNAVAILABLE.
-
-Режимы (переменная DLP_STUB_MODE): allow | mask | block | fail | hang | unavailable.
-Режимы нужны для демо-сценариев и проверки критериев приёмки: block - вердикт block, fail - status=failed,
-hang - вечный pending (Router завершает задачу failed/TIMEOUT), unavailable - 503.
-
-На локальном стенде S1 работает по HTTP; HTTPS Router->DLP - это S2 (Router_sprint1).
-Текст пользователя не логируется (правило K2, пункт 4).
+Режимы: allow | mask | fail | hang | unavailable. Режим block удалён: DLP его
+не присылает, а blocked-операция проверяется подменой ответа в тестах.
 """
+
 from __future__ import annotations
 
 import logging
+import secrets
+from typing import Any
 
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
@@ -31,62 +24,44 @@ from .store import TaskConflictError, TaskStore
 
 log = logging.getLogger(__name__)
 
-# OpenAPI-описание тела и кодов K2: обработчик читает сырой Request, чтобы вернуть
-# ровно те коды, что в таблице ошибок K2 v1.1.0 (400/415 до разбора тела), поэтому
-# схема задана явно - для Swagger UI на /docs.
-_MASK_REQUEST_SCHEMA = {
-    "type": "object",
-    "required": ["task_id", "text"],
-    "properties": {
-        "task_id": {
-            "type": "string",
-            "maxLength": 256,
-            "description": "Идентификатор задачи, задаёт Router: {request_id}-m{i}",
+
+def _failed(
+    status_code: int,
+    code: str,
+    message: str,
+    request_id: str | None = None,
+) -> JSONResponse:
+    return JSONResponse(
+        status_code=status_code,
+        content={
+            "request_id": request_id,
+            "status": "failed",
+            "error": {"code": code, "message": message},
         },
-        "text": {
-            "type": "string",
-            "description": "Проверяемый текст (не логируется). Лимит DLP_MAX_TEXT_BYTES байт UTF-8",
-        },
-    },
-}
-
-_MASK_RESPONSES = {
-    "200": {"description": "Повтор того же task_id с тем же текстом - текущее состояние (кандидат RFC-K2-001)"},
-    "202": {"description": "Задача создана: {task_id, status: pending}"},
-    "400": {"description": "INVALID_REQUEST - битый JSON или нет обязательных полей"},
-    "409": {"description": "TASK_ID_CONFLICT - тот же task_id с другим текстом"},
-    "413": {"description": "TEXT_TOO_LARGE - текст больше DLP_MAX_TEXT_BYTES"},
-    "415": {"description": "UNSUPPORTED_MEDIA_TYPE - ожидается application/json"},
-    "422": {"description": "VALIDATION_ERROR - некорректные типы полей"},
-    "503": {"description": "DLP_UNAVAILABLE - режим unavailable"},
-}
-
-_POLL_RESPONSES = {
-    "200": {"description": "pending | done (вердикт allow/mask/block) | failed"},
-    "404": {"description": "TASK_NOT_FOUND - задачи нет (или истёк tombstone)"},
-    "410": {"description": "TASK_EXPIRED - результат удалён после TTL (30 мин по K2)"},
-    "503": {"description": "DLP_UNAVAILABLE - режим unavailable"},
-}
+    )
 
 
-def _error(status_code: int, code: str, message: str, task_id: str | None = None) -> JSONResponse:
-    payload = {"error": {"code": code, "message": message}}
-    if task_id is not None:
-        payload["error"]["task_id"] = task_id
-    return JSONResponse(status_code=status_code, content=payload)
+def _authorized(request: Request, expected_token: str) -> bool:
+    header = request.headers.get("authorization", "")
+    scheme, _, token = header.partition(" ")
+    if scheme.lower() != "bearer" or not token:
+        return False
+    return secrets.compare_digest(token, expected_token)
+
+
+def _pending(request_id: str) -> dict[str, Any]:
+    return {"request_id": request_id, "status": "pending"}
 
 
 def create_app(settings: StubSettings | None = None, configure_logging: bool = True) -> FastAPI:
     settings = settings or StubSettings.from_env()
     if configure_logging:
-        from .logging_setup_stub import setup_logging
-
         setup_logging(settings.log_level)
 
     app = FastAPI(
-        title="DLP stub (K2 v1.1.0)",
-        version="1.1.0",
-        description="Заглушка DLP для стенда S1: POST /v1/mask + GET /v1/mask/{task_id}",
+        title="DLP stub (interop K2 1.0.0)",
+        version="1.0.0",
+        description="Заглушка DLP: POST /interop/v1/check + GET /interop/v1/check/{request_id}",
     )
     app.state.cfg = settings
     app.state.store = TaskStore(
@@ -94,70 +69,103 @@ def create_app(settings: StubSettings | None = None, configure_logging: bool = T
         processing_s=settings.processing_s,
         result_ttl_s=settings.result_ttl_s,
         tombstone_ttl_s=settings.tombstone_ttl_s,
+        max_fragments=settings.max_fragments,
         max_text_bytes=settings.max_text_bytes,
     )
 
     log.info("dlp stub configured mode=%s", settings.mode)
 
-    @app.post(
-        "/v1/mask",
-        openapi_extra={
-            "requestBody": {
-                "required": True,
-                "content": {"application/json": {"schema": _MASK_REQUEST_SCHEMA}},
-            },
-            "responses": _MASK_RESPONSES,
-        },
-    )
-    async def create_mask_task(request: Request) -> JSONResponse:
-        cfg = request.app.state.cfg
+    @app.post("/interop/v1/check")
+    async def check(request: Request) -> JSONResponse:
+        cfg: StubSettings = request.app.state.cfg
         store: TaskStore = request.app.state.store
+        if not _authorized(request, cfg.token):
+            return _failed(401, "UNAUTHORIZED", "Invalid DLP token")
         if cfg.mode == "unavailable":
-            return _error(503, "DLP_UNAVAILABLE", "DLP detectors are unavailable")
-        content_type = request.headers.get("content-type", "")
-        if "application/json" not in content_type.lower():
-            return _error(415, "UNSUPPORTED_MEDIA_TYPE", "Expected application/json")
+            return _failed(503, "DLP_UNAVAILABLE", "DLP detectors are unavailable")
+
+        body_bytes = await request.body()
+        if len(body_bytes) > cfg.max_body_bytes:
+            return _failed(413, "REQUEST_TOO_LARGE", "Request body is too large")
         try:
             body = await request.json()
         except Exception:
-            return _error(400, "INVALID_REQUEST", "Malformed JSON body")
+            return _failed(400, "INVALID_REQUEST", "Malformed JSON body")
         if not isinstance(body, dict):
-            return _error(400, "INVALID_REQUEST", "JSON object expected")
-        task_id = body.get("task_id")
-        text = body.get("text")
-        if task_id is None or text is None:
-            return _error(400, "INVALID_REQUEST", "Fields task_id and text are required")
-        if not isinstance(task_id, str) or not task_id or len(task_id) > 256:
-            return _error(422, "VALIDATION_ERROR", "Field task_id must be a non-empty string (<= 256)")
-        if not isinstance(text, str) or not text:
-            return _error(422, "VALIDATION_ERROR", "Field text must be a non-empty string")
-        code = store.validate_text(text)
-        if code == "TEXT_TOO_LARGE":
-            return _error(413, "TEXT_TOO_LARGE", "Text is too large")
-        try:
-            state = store.create_task(task_id, text)
-        except TaskConflictError:
-            return _error(409, "TASK_ID_CONFLICT", "Same task_id with different text", task_id=task_id)
-        # В логах только служебные поля: task_id и статус (не текст).
-        log.info("dlp task state task_id=%s status=%s", task_id, state["status"])
-        return JSONResponse(status_code=202 if state["status"] == "pending" else 200, content=state)
+            return _failed(400, "INVALID_REQUEST", "JSON object expected")
 
-    @app.get("/v1/mask/{task_id}", openapi_extra={"responses": _POLL_RESPONSES})
-    def get_mask_task(task_id: str, request: Request) -> JSONResponse:
-        cfg = request.app.state.cfg
+        request_id = body.get("request_id")
+        if not isinstance(request_id, str) or not request_id or len(request_id) > 128:
+            return _failed(400, "INVALID_REQUEST", "Field request_id must be a non-empty string")
+        raw_fragments = body.get("fragments")
+        if not isinstance(raw_fragments, list):
+            return _failed(400, "INVALID_REQUEST", "Field fragments must be a list", request_id)
+
+        fragments: list[tuple[str, str]] = []
+        for raw in raw_fragments:
+            if not isinstance(raw, dict):
+                return _failed(400, "INVALID_REQUEST", "Fragment must be an object", request_id)
+            fragment_id = raw.get("id")
+            text = raw.get("text")
+            if not isinstance(fragment_id, str) or not isinstance(text, str):
+                return _failed(
+                    400,
+                    "INVALID_REQUEST",
+                    "Fragment id and text must be strings",
+                    request_id,
+                )
+            fragments.append((fragment_id, text))
+
+        validation_error = store.validate_fragments(fragments)
+        if validation_error == "TOO_MANY_FRAGMENTS":
+            return _failed(413, "TOO_MANY_FRAGMENTS", "Too many fragments", request_id)
+        if validation_error == "TEXT_TOO_LARGE":
+            return _failed(413, "TEXT_TOO_LARGE", "Package text is too large", request_id)
+        if validation_error is not None:
+            return _failed(400, "INVALID_FRAGMENTS", "Fragment ids must be unique", request_id)
+
+        try:
+            state = store.create(request_id, fragments)
+        except TaskConflictError:
+            return _failed(
+                409,
+                "CONFLICT",
+                "Same request_id with different content",
+                request_id,
+            )
+
+        status = state.get("status")
+        if status == "done":
+            log.info("dlp check done request_id=%s", request_id)
+            return JSONResponse(status_code=200, content=state)
+        log.info("dlp check pending request_id=%s", request_id)
+        if status == "failed":
+            # POST отдаёт только pending/done; failed будет виден при опросе.
+            return JSONResponse(status_code=202, content=_pending(request_id))
+        return JSONResponse(status_code=202, content=state)
+
+    @app.get("/interop/v1/check/{request_id}")
+    def get_check(request_id: str, request: Request) -> JSONResponse:
+        cfg: StubSettings = request.app.state.cfg
         store: TaskStore = request.app.state.store
+        if not _authorized(request, cfg.token):
+            return _failed(401, "UNAUTHORIZED", "Invalid DLP token", request_id)
         if cfg.mode == "unavailable":
-            return _error(503, "DLP_UNAVAILABLE", "DLP detectors are unavailable")
-        kind, state = store.get_state(task_id)
+            return _failed(503, "DLP_UNAVAILABLE", "DLP detectors are unavailable", request_id)
+
+        kind, state = store.get_state(request_id)
         if kind == "not_found":
-            return _error(404, "TASK_NOT_FOUND", "Task not found", task_id=task_id)
+            return _failed(404, "NOT_FOUND", "Check not found", request_id)
         if kind == "expired":
-            return _error(410, "TASK_EXPIRED", "Task expired", task_id=task_id)
-        log.info("dlp task polled task_id=%s status=%s", task_id, state["status"])
+            return _failed(410, "EXPIRED", "Check result expired", request_id)
+        assert state is not None
         return JSONResponse(status_code=200, content=state)
 
-    @app.get("/healthz")
-    def healthz() -> dict:
-        return {"status": "ok"}
+    @app.get("/health/ready")
+    def health_ready(request: Request) -> JSONResponse:
+        cfg: StubSettings = request.app.state.cfg
+        if cfg.mode == "unavailable":
+            return JSONResponse(status_code=503, content={"status": "unavailable"})
+        return JSONResponse(status_code=200, content={"status": "ok"})
 
     return app
