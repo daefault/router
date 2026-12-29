@@ -1,20 +1,49 @@
 # Router
 
 Сервис LLM Gateway: принимает запрос ЛК, проверяет весь контекст в DLP одним
-пакетом, выбирает модель и возвращает результат. В активном контуре используются
-заглушки DLP и модели; бюджет и события пока не входят.
+пакетом, выбирает модель и возвращает результат. DLP и модель пока заменяют
+заглушки, бюджета и событий ещё нет.
+
+Что осталось поправить после спринтов 1-2: [docs/REVIEW_SPRINT_1_2.md](docs/REVIEW_SPRINT_1_2.md).
 
 ## Что внутри
 
 | Компонент | Что делает | Код |
 |---|---|---|
-| API Router | `POST /v1/requests`, `GET /v1/requests/{request_id}`, лимиты и повторы | `app/main.py`, `app/api/v1/` |
-| Модельный этап | DLP-проверка пакета, выбор модели, один вызов адаптера, сохранение итога | `app/application/` |
-| Клиент DLP | `POST /interop/v1/check`, опрос `GET /interop/v1/check/{request_id}`, Bearer, дедлайн 20 с | `app/worker/dlp_client.py` |
-| Сборка пакета | История, файлы и новое сообщение одним пакетом; роли и порядок остаются у Router | `app/worker/dlp_package.py` |
-| Проверенный контекст | Восстановление сообщений только из ответа DLP | `app/worker/dlp_context.py` |
-| Заглушка DLP | interop K2 1.0.0, режимы `allow/mask/fail/hang/unavailable` | `dlp_stub/` |
+| API | Приём, лимиты, повторы, выдача результата, каталог, health | `app/main.py`, `app/api/v1/` |
+| Воркер | Берёт задачу из очереди, ведёт до итога, забирает задачи упавших | `app/workers/` |
+| Обработка запроса | DLP, выбор модели, один вызов адаптера | `app/application/processor.py` |
+| Хранилище | Состояния и очередь в постоянном Redis, снимки и ответы во временном | `app/infrastructure/redis/` |
+| Клиент DLP | `POST /interop/v1/check`, опрос, Bearer, срок 20 с | `app/infrastructure/dlp/` |
+| Пакет и проверенный контекст | История, файлы и сообщение одним пакетом; в модель идёт только текст из ответа DLP | `app/domain/dlp_package.py`, `app/domain/dlp_context.py` |
+| Сборка | Одни и те же зависимости для API и воркера | `app/container.py`, `app/core/config.py` |
+| Заглушка DLP | K2 1.0.0 по HTTP, режимы `allow/mask/fail/hang/unavailable` | `dlp_stub/` |
 | Заглушка модели | Один настроенный `demo-model`, запоминает полученные запросы | `app/infrastructure/mock_provider.py` |
+
+## Как проходит запрос
+
+1. API проверяет токен, размеры и поля, считает отпечаток и смотрит, не было ли такого
+   `request_id`. Повтор получает прежнее состояние, новый запрос идёт дальше.
+2. Снимок запроса ложится во временный Redis. Затем одним скриптом в постоянном Redis
+   появляются состояние `queued` и задача в потоке `router:jobs:v1`. В задаче только
+   `request_id`. ЛК получает 202.
+3. Воркер берёт задачу в аренду (`running`), проверяет сроки и отправляет пакет в DLP.
+4. Перед вызовом модели на диск пишется `dispatching`. С этого момента модель второй раз
+   не вызывается ни при каком сбое.
+5. Ответ сохраняется во временный Redis, затем одним скриптом пишутся итог и `XACK`.
+   Только после этого ЛК видит операцию завершённой.
+
+Если воркер упал, через `ROUTER_WORKER_LEASE_SECONDS` задачу забирает другой обработчик.
+Из `running` он начинает заново. Из `dispatching` отдаёт сохранённый ответ, а если ответа
+нет, завершает операцию с кодом `UNKNOWN_OUTCOME`. У каждой аренды свой номер поколения,
+поэтому проснувшийся старый обработчик ничего записать не может.
+
+| Где | Ключ | Что внутри | Срок |
+|---|---|---|---|
+| Временный Redis | `router:snapshot:<id>:<попытка>` | Снимок запроса | До завершения, не дольше 10 минут |
+| Временный Redis | `router:answer:<id>:<поколение>` | Ответ модели | 10 минут |
+| Постоянный Redis | `router:op:<id>` | Состояние, владелец, отпечаток, коды, расход. Текста нет | 24 часа |
+| Постоянный Redis | `router:jobs:v1` | Очередь, группа `router-workers` | До `XACK` |
 
 ## Запуск
 
@@ -26,14 +55,12 @@ curl http://localhost:8000/health/ready
 curl http://localhost:8001/health/ready
 ```
 
-`/health/live` проверяет только процесс. `/health/ready` проверяет Redis и
-`GET /health/ready` DLP. Старые `/healthz` и `/readyz` оставлены синонимами
-`/health/live` и `/health/ready`; они удаляются при консолидации.
+`/health/live` проверяет только процесс. `/health/ready` отвечает 200, когда доступны оба
+Redis и DLP и настроен адаптер модели.
 
 ### Демо-запрос
 
-Активный API использует `Authorization: Bearer` и `X-Actor-Id` из K1.
-Используйте синтетический UUID4, телефон и почту.
+API ждёт `Authorization: Bearer` и `X-Actor-Id` из K1. Используйте синтетический UUID4, телефон и почту.
 
 ```bash
 REQUEST_ID=$(python -c 'import uuid; print(uuid.uuid4())')
@@ -42,7 +69,7 @@ curl -s -X POST http://localhost:8000/v1/requests \
   -H "Authorization: Bearer SYNTHETIC-K1-SERVICE-TOKEN" \
   -H "X-Actor-Id: user-1" \
   -d "{\"request_id\":\"$REQUEST_ID\",\"chat_id\":\"chat-demo-001\",\"text\":\"Сделай тон деловым\",\"context\":[{\"role\":\"user\",\"content\":\"Мой телефон +7 900 000-00-00\"}],\"attachments\":[{\"attachment_id\":\"att-1\",\"text\":\"Почта ivan@example.invalid\"}],\"model_preference\":{\"mode\":\"required\",\"model_id\":\"demo-model\"},\"allowed_model_ids\":[\"demo-model\"]}"
-sleep 1
+sleep 3
 curl -s -H "Authorization: Bearer SYNTHETIC-K1-SERVICE-TOKEN" \
   -H "X-Actor-Id: user-1" "http://localhost:8000/v1/requests/$REQUEST_ID"
 ```
@@ -52,11 +79,23 @@ curl -s -H "Authorization: Bearer SYNTHETIC-K1-SERVICE-TOKEN" \
 
 ## Запуск без Docker
 
-Нужны Python 3.12, Poetry и Redis.
+Нужны Python 3.12, Poetry, два Redis и заглушка DLP. Проще взять их из compose, а API и
+воркер запустить руками. Порты Redis для этого нужно открыть у себя в
+`docker-compose.override.yml`: 6379 для временного, 6381 для постоянного.
 
 ```bash
 poetry install
 poetry run uvicorn app.main:app --port 8000
+poetry run python -m app.workers.main
+```
+
+## Запуск на машине с готовым Redis
+
+`docker-compose.server.yml` поднимает API, воркер и заглушку DLP, а Redis берёт из сети
+`router-infra`. Адреса с паролями, токены и ключ отпечатков лежат в `.env` рядом.
+
+```bash
+docker compose -f docker-compose.server.yml up -d --build
 ```
 
 ## Проверки
@@ -67,25 +106,24 @@ poetry run mypy app dlp_stub
 poetry run pytest -q
 ```
 
-Live-набор клиента DLP запускается по заглушке так:
+Без дополнительных переменных тесты идут на хранилище в памяти. Проверки, которым нужны
+настоящие сервисы, пропускаются, пока не заданы их адреса:
+
+| Что проверяем | Переменные | Файл |
+|---|---|---|
+| Очередь, повторы, падение воркера на двух Redis | `REDIS_TEST_EPHEMERAL_URL`, `REDIS_TEST_DURABLE_URL` | `tests/test_operation_store.py` |
+| Выбранная DLP тем же клиентом | `DLP_BASE_URL`, `DLP_TOKEN` | `tests/test_dlp_live.py` |
+| Запущенный Router по HTTP, как ходит ЛК | `ROUTER_BASE_URL`, `ROUTER_K1_SERVICE_TOKEN` | `tests/test_live_router.py` |
 
 ```bash
+docker compose up -d --build
+ROUTER_BASE_URL=http://localhost:8000 poetry run pytest -q tests/test_live_router.py
 DLP_BASE_URL=http://localhost:8001 DLP_TOKEN=local-dlp-token poetry run pytest -q tests/test_dlp_live.py
 ```
 
-Матрица режимов заглушки в этом файле поднимает локальный HTTP-сервер сама.
-Тесты с `DLP_BASE_URL`/`DLP_TOKEN` пропускаются, если эти переменные не заданы;
-без правки кода они же запускаются на выбранной реальной DLP.
-
-Интеграционный тест с настоящим Redis запускается при заданном `REDIS_TEST_URL`:
-
-```bash
-docker run --rm -d -p 6379:6379 redis:7-alpine
-REDIS_TEST_URL=redis://localhost:6379/15 poetry run pytest -q tests/test_integration_redis.py
-```
-
-Без `REDIS_TEST_URL` интеграционный тест пропускается; unit-тесты работают на
-подделке Redis и подменённых HTTP-ответах.
+Тесты Redis пишут ключи под своим именем и удаляют их, поэтому их можно запускать и на
+Redis с данными. `tests/test_review_remarks.py` содержит известные дефекты: они помечены
+`xfail`, и метку снимает тот, кто исправил.
 
 ## Стенд
 
@@ -116,10 +154,9 @@ REDIS_TEST_URL=redis://localhost:6379/15 poetry run pytest -q tests/test_integra
    Файл не коммитится. Владелец реального общего Redis переносит в свой ACL
    запись `user router ...` (и при необходимости `user default off`), не
    заменяя остальных пользователей.
-5. **DLP.** Отдельного сервиса DLP в этом compose нет. Активный `app.main`
-   сейчас использует заглушку DLP и in-memory очередь; `DLP_BASE_URL` и
-   `DLP_TOKEN` нужны отдельному worker и будущему подключению реальной DLP.
-   Заполните их по `.env.example`.
+5. **DLP.** Отдельного сервиса DLP в этом compose нет. API и воркер ходят по адресу
+   `DLP_BASE_URL` с токеном `DLP_TOKEN`. Пока DLP недоступна, `/health/ready` отвечает
+   503 и новые запросы не принимаются.
 
 ### Запуск
 
@@ -134,8 +171,7 @@ curl -fsS https://<имя-router>/health/live
 
 HTTPS-адрес: `https://<имя-router>/`. Ответ `{"status":"ok"}` на
 `/health/live` подтверждает, что Router открывается через TLS-прокси.
-`/health/ready` в текущем контуре тоже отвечает `200`; его зависимость от
-реальной DLP появится вместе с карточкой подключения DLP.
+`/health/ready` отвечает `200`, когда доступны оба Redis и DLP.
 
 Остановка: `docker compose -f docker-compose.stand.yml down`. Тома
 `redis-durable-data` и `redis-events-data` сохраняются; для их удаления
@@ -145,9 +181,8 @@ HTTPS-адрес: `https://<имя-router>/`. Ответ `{"status":"ok"}` на
 
 | Переменная | Назначение |
 |---|---|
-| `REDIS_URL` | Текущий контур читает это имя; в стенде указывает на `redis-ephemeral` |
 | `REDIS_EPHEMERAL_URL` | Временный Redis: снимки и ответы, без записи на диск |
-| `REDIS_DURABLE_URL` | Постоянный Redis: очередь, состояния, отпечатки, журнал |
+| `REDIS_DURABLE_URL` | Постоянный Redis: очередь, состояния, отпечатки |
 | `REDIS_EVENTS_URL` | Общий Redis событий, TLS на 6380, учётная запись Router только `XADD` |
 | `REDIS_EVENTS_CA_FILE` | CA для `scripts/check_redis_acl.sh` |
 | `REDIS_EVENTS_ACL_FILE` | Путь к `users.acl` (по умолчанию `infra/stand/redis/users.acl`) |
@@ -203,13 +238,18 @@ scripts/check_redis_acl.sh
 | `MAX_TEXT_BYTES` | 65536 | Новое сообщение + история + файлы, байт UTF-8 |
 | `MAX_CONTEXT_MESSAGES` | 20 | Сообщения истории, превышение → 422 |
 | `MAX_ATTACHMENTS` | 4 | Файлы, превышение → 422 |
-| `MAX_QUEUE_LENGTH` | 100 | Длина очереди, превышение → 429 |
+| `MAX_QUEUE_LENGTH` | 100 | Сколько запросов ждёт обработчика, превышение → 429 |
 | `QUEUE_WAIT_TIMEOUT_S` | 30 | Ожидание в очереди, больше → `failed` `TIMEOUT` |
 | `OPERATION_DEADLINE_S` | 180 | Общий срок операции, больше → `failed` `TIMEOUT` |
 | `RESULT_TTL_S` | 600 | Хранение результата после завершения |
 | `REPLAY_TTL_S` | 86400 | Защита от повторов по отпечатку |
 | `REQUEST_RAW_TTL_S` | 600 | Снимок запроса до завершения |
 | `ROUTER_HMAC_KEY` | локальный синтетический | Ключ HMAC-отпечатка |
+| `ROUTER_K1_SERVICE_TOKEN` | синтетический | Токен, с которым приходит ЛК |
+| `REDIS_EPHEMERAL_URL` | `redis://localhost:6379/0` | Временный Redis |
+| `REDIS_DURABLE_URL` | `redis://localhost:6381/0` | Постоянный Redis |
+| `ROUTER_WORKER_CONCURRENCY` | 8 | Сколько задач процесс ведёт одновременно |
+| `ROUTER_WORKER_LEASE_SECONDS` | 15 | Через сколько задачу упавшего воркера заберёт другой |
 | `DLP_BASE_URL` | `http://localhost:8001` | Адрес DLP |
 | `DLP_TOKEN` | локальный синтетический | Bearer-токен DLP |
 | `DLP_VERIFY` | `true` | Проверка TLS-сертификата DLP |
@@ -247,8 +287,8 @@ scripts/check_redis_acl.sh
 - `GET /interop/v1/check/{request_id}`: 200 `pending`, `done` или `failed`.
   `pending` при опросе приходит с HTTP 200.
 - Опрос: старт 250 мс, рост до 1 с, случайный сдвиг; дедлайн 20 с от POST.
-- `allow`/`mask`: текст из ответа DLP, `stage=ready_for_model`, `dlp_expires_at`
-  сохраняется в записи.
+- `allow`/`mask`: в модель идёт текст из ответа DLP. Перед вызовом ещё раз проверяем
+  `expires_at`.
 - `block` с пустым списком: `blocked`, `DLP_POLICY`.
 - Ошибка DLP: `failed` с `DLP_UNAVAILABLE`, `DLP_INVALID_RESPONSE`,
   `DLP_TIMEOUT` или `DLP_EXPIRED`.
@@ -262,21 +302,15 @@ blocked-операция проверяется подменой ответа в
 
 ## Осознанные отступления и границы
 
-- **Заголовки K1.** Активный `app.main` использует `Authorization: Bearer` и
-  `X-Actor-Id`. Исторический `app/api/main.py` ещё принимает `X-User-Id` и в
-  docker-compose не поднимается.
 - **`expires_at` в K1.** Схема ROUTING не содержит поле в ответах `done`/`failed`,
-  поэтому оно не добавлено. Срок результата хранится внутри записи и даёт 410
-  после истечения.
+  поэтому оно не добавлено. Время завершения хранится в записи операции и даёт 410
+  через 10 минут.
 - **Коды DLP за 401/403.** По решению по карточке №251 приоритет у ROUTING:
   оба HTTP-кода дают `DLP_UNAVAILABLE`. В `DLP_K2_ANSWERS.md` для них указаны
   `DLP_AUTH`/`DLP_FORBIDDEN`, но эти коды не входят в контракт и до его
   изменения не внедряются.
-- Активный контур пока использует in-memory очередь; Redis Streams, поколения
-  обработчика, `XACK`, `dispatching`, бюджет и события не внедрены.
-- История, файлы и новое сообщение входят в пакет DLP на каждом ходе; сборка и
-  восстановление проверенного контекста — `app/worker/dlp_package.py` и
-  `app/worker/dlp_context.py`.
+- Бюджет, события K4 и выбор модели в `auto` ещё не внедрены, это задачи спринта 3.
+- История, файлы и новое сообщение входят в пакет DLP на каждом ходе.
 - Карта замен DLP больше не используется: interop K2 возвращает готовый текст.
   Исходный текст очищается при завершении операции.
 - Выбранный адрес DLP в запись операции не сохраняется: в настройках один адрес.
@@ -300,13 +334,7 @@ blocked-операция проверяется подменой ответа в
 отдельно. Реальные данные и реальный провайдер до приёмки безопасности не
 используются.
 
-## Активный контур и модельный этап
+## Другие документы
 
-`docker-compose.yml` и `uvicorn app.main:app` поднимают контур с модельным этапом:
-`app/main.py` → `app/api/v1/routes.py` → `app/application/processor.py` → DLP →
-`CheckedContext` → адаптер. Полный контекст (история, файлы, новое сообщение)
-проверяется одним пакетом на каждом ходе. Старые `app/api/main.py` и `app/worker/`
-остаются в дереве как исторический контур и в compose не используются для API.
-
-Описание правил выбора модели: docs/BOOKSTACK_MODEL_SELECTION_276.md, демо-сценарий:
-docs/DEMO_SCENARIO_277.md.
+- Правила выбора модели: [docs/BOOKSTACK_MODEL_SELECTION_276.md](docs/BOOKSTACK_MODEL_SELECTION_276.md)
+- Сценарий демо: [docs/DEMO_SCENARIO_277.md](docs/DEMO_SCENARIO_277.md)

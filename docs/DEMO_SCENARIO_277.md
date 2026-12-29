@@ -19,19 +19,18 @@
 ### 1. Прогнать автотесты
 
 ```powershell
-$env:PYTHONPATH = "D:\4 kurs\Tuitp\router"
-python -m unittest discover -s "D:\4 kurs\Tuitp\router\tests" -v
+poetry run pytest -q
 ```
 
-Ожидаемо: все **17 тестов** проходят со статусом `OK`.
+Ожидаемо: ошибок нет. Тесты с пометкой `xfailed` это известные замечания из `REVIEW_SPRINT_1_2.md`.
 
 ### 2. Запустить сервис
 
-Откройте **первое окно терминала** и запустите Router:
+Откройте **первое окно терминала**, поднимите Router вместе с воркером, двумя Redis и заглушкой DLP и оставьте в нём логи:
 
 ```powershell
-$env:PYTHONPATH = "D:\4 kurs\Tuitp\router"
-uvicorn app.main:app --host 127.0.0.1 --port 8080
+docker compose up -d --build
+docker compose logs -f api worker
 ```
 
 Откройте **второе окно терминала** и один раз сохраните общие заголовки (синтетический токен и тестовый пользователь):
@@ -53,9 +52,9 @@ $headers = @{
 Показываем, что `/health/live` и `/health/ready` отвечают `ok`, а `GET /v1/models` возвращает все настроенные модели, в том числе отключённую `offline-model`.
 
 ```powershell
-Invoke-RestMethod "http://127.0.0.1:8080/health/live"
-Invoke-RestMethod "http://127.0.0.1:8080/health/ready"
-Invoke-RestMethod "http://127.0.0.1:8080/v1/models" -Headers $headers | ConvertTo-Json -Depth 4
+Invoke-RestMethod "http://127.0.0.1:8000/health/live"
+Invoke-RestMethod "http://127.0.0.1:8000/health/ready"
+Invoke-RestMethod "http://127.0.0.1:8000/v1/models" -Headers $headers | ConvertTo-Json -Depth 4
 ```
 
 **Что должно получиться:**
@@ -79,14 +78,14 @@ $body = @{
 } | ConvertTo-Json -Depth 5
 
 # 1. Отправка нового запроса -> 202 pending
-Invoke-RestMethod -Method Post "http://127.0.0.1:8080/v1/requests" -Headers $headers -Body $body
+Invoke-RestMethod -Method Post "http://127.0.0.1:8000/v1/requests" -Headers $headers -Body $body
 
 # 2. Получение готового ответа -> 200 done
-Start-Sleep -Milliseconds 150
-Invoke-RestMethod "http://127.0.0.1:8080/v1/requests/$id" -Headers $headers | ConvertTo-Json -Depth 4
+Start-Sleep -Seconds 3
+Invoke-RestMethod "http://127.0.0.1:8000/v1/requests/$id" -Headers $headers | ConvertTo-Json -Depth 4
 
 # 3. Повтор того же POST -> сразу 200 done без второго вызова модели
-Invoke-RestMethod -Method Post "http://127.0.0.1:8080/v1/requests" -Headers $headers -Body $body | ConvertTo-Json -Depth 4
+Invoke-RestMethod -Method Post "http://127.0.0.1:8000/v1/requests" -Headers $headers -Body $body | ConvertTo-Json -Depth 4
 ```
 
 **Что должно получиться:**
@@ -110,9 +109,9 @@ $body2 = @{
   allowed_model_ids = @("demo-model", "backup-model")
 } | ConvertTo-Json -Depth 5
 
-Invoke-RestMethod -Method Post "http://127.0.0.1:8080/v1/requests" -Headers $headers -Body $body2
-Start-Sleep -Milliseconds 150
-Invoke-RestMethod "http://127.0.0.1:8080/v1/requests/$id2" -Headers $headers | ConvertTo-Json -Depth 4
+Invoke-RestMethod -Method Post "http://127.0.0.1:8000/v1/requests" -Headers $headers -Body $body2
+Start-Sleep -Seconds 3
+Invoke-RestMethod "http://127.0.0.1:8000/v1/requests/$id2" -Headers $headers | ConvertTo-Json -Depth 4
 ```
 
 **Что должно получиться:**
@@ -123,20 +122,27 @@ Invoke-RestMethod "http://127.0.0.1:8080/v1/requests/$id2" -Headers $headers | C
 
 ### Шаг 4. Блокировка DLP (`block`)
 
-Отправляем текст со специальным тестовым триггером блокировки `BLOCK_POLICY_TRIGGER`.
+Перезапускаем заглушку DLP в режиме `block` и отправляем обычный текст.
+
+> Режима `block` в `dlp_stub` пока нет, это замечание к #264. До исправления шаг показываем тестом:
+> `poetry run pytest -q tests/test_dlp_live.py -k block`.
+
+```powershell
+$env:DLP_STUB_MODE = "block"; docker compose up -d dlp-stub
+```
 
 ```powershell
 $id3 = [guid]::NewGuid().ToString()
 $body3 = @{
   request_id        = $id3
   chat_id           = "chat-demo"
-  text              = "BLOCK_POLICY_TRIGGER"
+  text              = "Обычный текст"
   allowed_model_ids = @("demo-model")
 } | ConvertTo-Json -Depth 5
 
-Invoke-RestMethod -Method Post "http://127.0.0.1:8080/v1/requests" -Headers $headers -Body $body3
-Start-Sleep -Milliseconds 150
-Invoke-RestMethod "http://127.0.0.1:8080/v1/requests/$id3" -Headers $headers | ConvertTo-Json -Depth 4
+Invoke-RestMethod -Method Post "http://127.0.0.1:8000/v1/requests" -Headers $headers -Body $body3
+Start-Sleep -Seconds 3
+Invoke-RestMethod "http://127.0.0.1:8000/v1/requests/$id3" -Headers $headers | ConvertTo-Json -Depth 4
 ```
 
 **Что должно получиться:**
