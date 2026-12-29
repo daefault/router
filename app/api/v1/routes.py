@@ -1,10 +1,10 @@
 from __future__ import annotations
 
-import hashlib
+import asyncio
 import hmac
 import json
 import re
-from typing import Annotated, Any, Literal
+from typing import TYPE_CHECKING, Annotated, Any, Literal
 
 from fastapi import APIRouter, Depends, Header, Request
 from fastapi.responses import JSONResponse
@@ -13,6 +13,10 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_valida
 from app.core.errors import ErrorCode, safe_message_for
 from app.core.safe_logging import log_safe_event
 from app.domain.models import Attachment, Message, ModelPreference, RouterJob, TerminalResult
+from app.domain.operation import OperationView, request_fingerprint
+
+if TYPE_CHECKING:
+    from app.container import RouterContainer
 
 UUID4_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$")
 _NO_STORE = {"Cache-Control": "no-store"}
@@ -47,8 +51,9 @@ class SubmitRequestDTO(_StrictDTO):
     request_id: str = Field(pattern=UUID4_RE.pattern)
     chat_id: str = Field(min_length=1, max_length=128)
     text: str
-    context: list[MessageDTO] = Field(default_factory=list, max_length=20)
-    attachments: list[AttachmentDTO] = Field(default_factory=list, max_length=4)
+    # Число сообщений и файлов ограничивают настройки, см. submit_request.
+    context: list[MessageDTO] = Field(default_factory=list)
+    attachments: list[AttachmentDTO] = Field(default_factory=list)
     model_preference: Annotated[AutoPreferenceDTO | RequiredPreferenceDTO, Field(discriminator="mode")] = (
         Field(default_factory=AutoPreferenceDTO)
     )
@@ -99,32 +104,45 @@ def _serialize_terminal(res: TerminalResult) -> dict[str, Any]:
     }
 
 
-def _dedup_response(status: str, request_id: str, chat_id: str, res: TerminalResult | None) -> JSONResponse | None:
-    if status == "not_found":
-        return safe_error_response(404, ErrorCode.NOT_FOUND.value)
-    if status == "conflict":
+def _view_response(view: OperationView, request_id: str) -> JSONResponse:
+    """Ответ по уже известной операции: одинаковый для повтора POST и для GET."""
+    if view.status == "conflict":
         return safe_error_response(409, ErrorCode.CONFLICT.value)
-    if status == "expired":
+    if view.status == "expired":
         return safe_error_response(410, ErrorCode.RESULT_EXPIRED.value)
-    if status == "pending":
+    if view.status == "pending":
+        return _pending_response(200, request_id, view.chat_id)
+    if view.status == "terminal" and view.result is not None:
         return JSONResponse(
-            status_code=200,
-            content={"request_id": request_id, "chat_id": chat_id, "status": "pending"},
-            headers=_NO_STORE,
+            status_code=200, content=_serialize_terminal(view.result), headers=_NO_STORE
         )
-    if status == "terminal" and res is not None:
-        return JSONResponse(status_code=200, content=_serialize_terminal(res), headers=_NO_STORE)
-    return None
+    return safe_error_response(404, ErrorCode.NOT_FOUND.value)
 
 
-def _payload_hmac(key: str, dto: SubmitRequestDTO) -> str:
-    raw = json.dumps(
-        dto.model_dump(mode="json"),
-        ensure_ascii=False,
-        sort_keys=True,
-        separators=(",", ":"),
-    ).encode("utf-8")
-    return hmac.new(key.encode("utf-8"), raw, hashlib.sha256).hexdigest()
+def _pending_response(status_code: int, request_id: str, chat_id: str) -> JSONResponse:
+    return JSONResponse(
+        status_code=status_code,
+        content={"request_id": request_id, "chat_id": chat_id, "status": "pending"},
+        headers=_NO_STORE,
+    )
+
+
+def _to_job(dto: SubmitRequestDTO, actor_id: str) -> RouterJob:
+    preference = (
+        ModelPreference("required", dto.model_preference.model_id)
+        if isinstance(dto.model_preference, RequiredPreferenceDTO)
+        else ModelPreference("auto")
+    )
+    return RouterJob(
+        request_id=dto.request_id,
+        chat_id=dto.chat_id,
+        actor_id=actor_id,
+        text=dto.text,
+        model_preference=preference,
+        allowed_model_ids=tuple(dto.allowed_model_ids),
+        context=tuple(Message(item.role, item.content) for item in dto.context),
+        attachments=tuple(Attachment(item.attachment_id, item.text) for item in dto.attachments),
+    )
 
 
 def _verify_auth(request: Request, x_actor_id: str | None = Header(default=None, alias="X-Actor-Id")) -> str:
@@ -137,6 +155,12 @@ def _verify_auth(request: Request, x_actor_id: str | None = Header(default=None,
     return x_actor_id
 
 
+async def _dependencies_ready(di: RouterContainer) -> bool:
+    """Оба Redis, выбранная DLP и настроенный адаптер."""
+    store_ready, dlp_ready = await asyncio.gather(di.store.is_ready(), di.dlp_client.is_ready())
+    return bool(store_ready and dlp_ready and di.processor.list_models())
+
+
 @router.get("/health/live")
 async def health_live() -> dict[str, str]:
     return {"status": "ok"}
@@ -144,8 +168,7 @@ async def health_live() -> dict[str, str]:
 
 @router.get("/health/ready")
 async def health_ready(request: Request) -> JSONResponse:
-    di = request.app.state.container
-    if not (await di.dlp_client.is_ready() and di.processor.list_models()):
+    if not await _dependencies_ready(request.app.state.container):
         return safe_error_response(503, ErrorCode.SERVICE_UNAVAILABLE.value)
     return JSONResponse(status_code=200, content={"status": "ok"})
 
@@ -169,7 +192,7 @@ async def list_models(request: Request, _actor: str = Depends(_verify_auth)) -> 
 
 @router.post("/v1/requests")
 async def submit_request(request: Request, actor_id: str = Depends(_verify_auth)) -> JSONResponse:
-    di = request.app.state.container
+    di: RouterContainer = request.app.state.container
     cfg = di.settings
 
     raw_bytes = await request.body()
@@ -184,6 +207,9 @@ async def submit_request(request: Request, actor_id: str = Depends(_verify_auth)
     except ValidationError:
         return safe_error_response(422, ErrorCode.INVALID_REQUEST.value)
 
+    if len(dto.context) > cfg.max_context_messages or len(dto.attachments) > cfg.max_attachments:
+        return safe_error_response(422, ErrorCode.INVALID_REQUEST.value)
+
     text_bytes = (
         len(dto.text.encode("utf-8"))
         + sum(len(m.content.encode("utf-8")) for m in dto.context)
@@ -192,12 +218,13 @@ async def submit_request(request: Request, actor_id: str = Depends(_verify_auth)
     if text_bytes > cfg.k1_max_total_text_bytes:
         return safe_error_response(413, ErrorCode.PAYLOAD_TOO_LARGE.value)
 
-    digest = _payload_hmac(cfg.k1_service_token, dto)
-    seen_status, existing = di.job_store.lookup_submission(
-        request_id=dto.request_id, actor_id=actor_id, payload_hmac=digest
+    # Повтор проверяем раньше очереди и готовности: ЛК узнаёт судьбу запроса и при перегрузке.
+    fingerprint = request_fingerprint(dto.model_dump(mode="json"), cfg.hmac_key)
+    known = await di.store.lookup(
+        request_id=dto.request_id, actor_id=actor_id, fingerprint=fingerprint
     )
-    if (resp := _dedup_response(seen_status, dto.request_id, dto.chat_id, existing)) is not None:
-        return resp
+    if known.status != "miss":
+        return _view_response(known, dto.request_id)
 
     if not dto.allowed_model_ids:
         return safe_error_response(422, ErrorCode.INVALID_REQUEST.value)
@@ -205,49 +232,25 @@ async def submit_request(request: Request, actor_id: str = Depends(_verify_auth)
         dto.model_preference.model_id not in dto.allowed_model_ids
     ):
         return safe_error_response(422, ErrorCode.MODEL_FORBIDDEN.value)
-    if di.queue.pending_count() >= cfg.max_pending_jobs:
+    if await di.store.waiting_count() >= cfg.max_pending_jobs:
         return safe_error_response(429, ErrorCode.RATE_LIMITED.value)
-    if not (await di.dlp_client.is_ready() and di.processor.list_models()):
+    if not await _dependencies_ready(di):
         return safe_error_response(503, ErrorCode.SERVICE_UNAVAILABLE.value)
 
-    reg_status, reg_existing = di.job_store.create_submission(
-        request_id=dto.request_id, chat_id=dto.chat_id, actor_id=actor_id, payload_hmac=digest
-    )
-    if (resp := _dedup_response(reg_status, dto.request_id, dto.chat_id, reg_existing)) is not None:
-        return resp
-
-    pref = (
-        ModelPreference("required", dto.model_preference.model_id)
-        if isinstance(dto.model_preference, RequiredPreferenceDTO)
-        else ModelPreference("auto")
-    )
-    job = RouterJob(
-        request_id=dto.request_id,
-        chat_id=dto.chat_id,
-        actor_id=actor_id,
-        text=dto.text,
-        model_preference=pref,
-        allowed_model_ids=tuple(dto.allowed_model_ids),
-        context=tuple(Message(item.role, item.content) for item in dto.context),
-        attachments=tuple(Attachment(item.attachment_id, item.text) for item in dto.attachments),
-    )
-    try:
-        di.queue.enqueue(job)
-    except OverflowError:
-        di.job_store.delete_submission(dto.request_id)
+    # Очередь и повтор проверяются ещё раз внутри submit одной операцией с постановкой задачи.
+    submitted = await di.store.submit(_to_job(dto, actor_id), fingerprint)
+    if submitted.status == "queue_full":
         return safe_error_response(429, ErrorCode.RATE_LIMITED.value)
+    if submitted.status != "created":
+        return _view_response(submitted, dto.request_id)
 
     log_safe_event(di.logger, "request_accepted", request_id=dto.request_id, status="pending")
-    return JSONResponse(
-        status_code=202,
-        content={"request_id": dto.request_id, "chat_id": dto.chat_id, "status": "pending"},
-        headers=_NO_STORE,
-    )
+    return _pending_response(202, dto.request_id, dto.chat_id)
 
 
 @router.get("/v1/requests/{request_id}")
 async def get_request(request_id: str, request: Request, actor_id: str = Depends(_verify_auth)) -> JSONResponse:
-    status, chat_id, res = request.app.state.container.job_store.get_for_actor(request_id, actor_id)
-    resp = _dedup_response(status, request_id, chat_id or "", res)
-    assert resp is not None
-    return resp
+    if UUID4_RE.fullmatch(request_id) is None:
+        return safe_error_response(404, ErrorCode.NOT_FOUND.value)
+    view = await request.app.state.container.store.lookup(request_id=request_id, actor_id=actor_id)
+    return _view_response(view, request_id)

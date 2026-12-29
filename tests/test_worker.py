@@ -5,7 +5,7 @@ import json
 import logging
 import unittest
 
-from app.application.processor import RequestProcessor
+from app.container import RouterContainer
 from app.core.config import RouterSettings
 from app.core.safe_logging import ALLOWED_LOG_FIELDS, SafeJsonFormatter
 from app.domain.models import (
@@ -15,12 +15,12 @@ from app.domain.models import (
     DlpIncident,
     ModelPreference,
     RouterJob,
+    TerminalResult,
 )
 from app.domain.security_gate import evaluate_dlp_result
 from app.infrastructure.dlp_stub import StubDlpClient
-from app.infrastructure.memory_store import InMemoryJobStore, InMemoryQueue
 from app.infrastructure.mock_provider import MockProviderAdapter
-from app.workers.request_worker import RequestWorker
+from tests.support import make_container, run_job
 
 
 class TestWorkerSprint2(unittest.IsolatedAsyncioTestCase):
@@ -37,20 +37,20 @@ class TestWorkerSprint2(unittest.IsolatedAsyncioTestCase):
         self.settings = RouterSettings()
         self.dlp = StubDlpClient()
         self.mock = MockProviderAdapter(logger=self.logger)
-        self.store = InMemoryJobStore()
-        self.queue = InMemoryQueue()
-        self.processor = RequestProcessor(
-            settings=self.settings,
-            dlp_client=self.dlp,
-            provider_adapter=self.mock,
-            job_store=self.store,
-            logger=self.logger,
-        )
-        await self.processor.refresh_catalog()
-        self.worker = RequestWorker(queue=self.queue, processor=self.processor)
+        self.container = await self._container(self.mock)
 
     async def asyncTearDown(self) -> None:
         await self.mock.aclose()
+
+    async def _container(self, adapter: MockProviderAdapter) -> RouterContainer:
+        container = make_container(
+            settings=self.settings, dlp_client=self.dlp, provider_adapter=adapter, logger=self.logger
+        )
+        await container.processor.refresh_catalog()
+        return container
+
+    async def _run(self, job: RouterJob) -> TerminalResult:
+        return await run_job(self.container, job)
 
     def _job(
         self,
@@ -75,7 +75,7 @@ class TestWorkerSprint2(unittest.IsolatedAsyncioTestCase):
         email = "secret@example.invalid"
         job = self._job("req-mask", text=f"Пиши {email}, звони {phone}")
 
-        res = await self.worker.execute_direct(job)
+        res = await self._run(job)
         self.assertEqual(res.status, "done")
         self.assertEqual(res.model_id, "demo-model")
         self.assertEqual(self.mock.total_calls, 1)
@@ -86,9 +86,9 @@ class TestWorkerSprint2(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn(phone, sent_text)
         self.assertNotIn(email, sent_text)
 
-        # Redelivery of finished job must not call DLP or model again
+        # Repeat of a finished job must not call DLP or model again
         checks_before = self.dlp.total_checks
-        again = await self.worker.execute_direct(job)
+        again = await self._run(job)
         self.assertEqual(again, res)
         self.assertEqual(self.mock.total_calls, 1)
         self.assertEqual(self.dlp.total_checks, checks_before)
@@ -101,34 +101,27 @@ class TestWorkerSprint2(unittest.IsolatedAsyncioTestCase):
 
     async def test_sprint2_refuses_other_models_and_checks_capabilities(self) -> None:
         # Other model in required -> MODEL_UNAVAILABLE, 0 calls
-        r_other = await self.worker.execute_direct(
+        r_other = await self._run(
             self._job("req-other", mode="required", model_id="backup-model")
         )
         self.assertEqual((r_other.status, r_other.error_code), ("failed", "MODEL_UNAVAILABLE"))
 
         # Forbidden model in required -> MODEL_FORBIDDEN
-        r_forb = await self.worker.execute_direct(
+        r_forb = await self._run(
             self._job("req-forb", mode="required", model_id="demo-model", allowed=("backup-model",))
         )
         self.assertEqual((r_forb.status, r_forb.error_code), ("failed", "MODEL_FORBIDDEN"))
 
         # auto when default_model_id is not allowed -> MODEL_UNAVAILABLE
-        r_auto = await self.worker.execute_direct(self._job("req-auto-no", allowed=("backup-model",)))
+        r_auto = await self._run(self._job("req-auto-no", allowed=("backup-model",)))
         self.assertEqual((r_auto.status, r_auto.error_code), ("failed", "MODEL_UNAVAILABLE"))
         self.assertEqual(self.mock.total_calls, 0)
 
         # Model without system role -> UNSUPPORTED_CAPABILITY, 0 calls
         no_sys = Capability("mock", "demo-model", frozenset(), 4096, 512, True, True, supports_system_role=False)
         limited_mock = MockProviderAdapter(catalog=(no_sys,), logger=self.logger)
-        proc = RequestProcessor(
-            settings=self.settings,
-            dlp_client=self.dlp,
-            provider_adapter=limited_mock,
-            job_store=InMemoryJobStore(),
-            logger=self.logger,
-        )
-        await proc.refresh_catalog()
-        r_cap = await proc.process(self._job("req-nosys", mode="required", model_id="demo-model"))
+        limited = await self._container(limited_mock)
+        r_cap = await run_job(limited, self._job("req-nosys", mode="required", model_id="demo-model"))
         self.assertEqual((r_cap.status, r_cap.error_code), ("failed", "UNSUPPORTED_CAPABILITY"))
         self.assertEqual(limited_mock.total_calls, 0)
         await limited_mock.aclose()
@@ -136,15 +129,8 @@ class TestWorkerSprint2(unittest.IsolatedAsyncioTestCase):
     async def test_model_without_max_output_tokens_support_is_rejected(self) -> None:
         cap = Capability("mock", "demo-model", frozenset(), 4096, 512, True, True)
         adapter = MockProviderAdapter(catalog=(cap,), logger=self.logger)
-        proc = RequestProcessor(
-            settings=self.settings,
-            dlp_client=self.dlp,
-            provider_adapter=adapter,
-            job_store=InMemoryJobStore(),
-            logger=self.logger,
-        )
-        await proc.refresh_catalog()
-        res = await proc.process(self._job("req-no-params", mode="required", model_id="demo-model"))
+        container = await self._container(adapter)
+        res = await run_job(container, self._job("req-no-params", mode="required", model_id="demo-model"))
         self.assertEqual((res.status, res.error_code), ("failed", "UNSUPPORTED_CAPABILITY"))
         self.assertEqual(adapter.total_calls, 0)
         await adapter.aclose()
@@ -159,7 +145,7 @@ class TestWorkerSprint2(unittest.IsolatedAsyncioTestCase):
         ]
         for rid, mode, status, reason, err in cases:
             self.dlp.set_request_mode(rid, mode)  # type: ignore[arg-type]
-            res = await self.worker.execute_direct(self._job(rid))
+            res = await self._run(self._job(rid))
             self.assertEqual((res.status, res.reason_code, res.error_code), (status, reason, err))
         self.assertEqual(self.mock.total_calls, 0)
 
@@ -192,7 +178,7 @@ class TestWorkerSprint2(unittest.IsolatedAsyncioTestCase):
 
     async def test_k3_response_and_error_mapping(self) -> None:
         self.mock.set_request_scenario("r-unk-fin", "unknown_finish")
-        self.assertEqual((await self.worker.execute_direct(self._job("r-unk-fin"))).status, "done")
+        self.assertEqual((await self._run(self._job("r-unk-fin"))).status, "done")
 
         for rid, scenario, expected_code in (
             ("r-cf", "content_filter", "PROVIDER_ERROR"),
@@ -203,5 +189,5 @@ class TestWorkerSprint2(unittest.IsolatedAsyncioTestCase):
             ("r-to", "timeout_unknown", "UNKNOWN_OUTCOME"),
         ):
             self.mock.set_request_scenario(rid, scenario)  # type: ignore[arg-type]
-            res = await self.worker.execute_direct(self._job(rid))
+            res = await self._run(self._job(rid))
             self.assertEqual((res.status, res.error_code), ("failed", expected_code))

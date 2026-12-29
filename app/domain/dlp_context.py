@@ -13,7 +13,7 @@ from typing import Literal
 
 from app.domain.models import DlpCheckResult, Message, utc_now
 from app.domain.security_gate import evaluate_dlp_result
-from .dlp_package import DlpPackage, PackagePart
+from app.domain.dlp_package import DlpPackage, PackagePart
 
 
 class _CheckedContextToken:

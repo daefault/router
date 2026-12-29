@@ -12,7 +12,8 @@ from app.core.safe_logging import ALLOWED_LOG_FIELDS, SafeJsonFormatter, log_saf
 from app.domain.models import Capability, CheckedRequest, Message, ProviderAdapter, ProviderError
 from app.infrastructure.adapter_factory import load_models_catalog
 from app.infrastructure.mock_provider import MockProviderAdapter
-from app.main import build_router_container, create_app
+from app.main import create_app
+from tests.support import make_container
 
 
 def create_second_adapter(
@@ -124,7 +125,7 @@ class TestAdapterAndCatalog(unittest.IsolatedAsyncioTestCase):
             models_config=models_json,
             default_model_id="m-on",
         )
-        app = create_app(container=build_router_container(settings=settings), run_background_worker=False)
+        app = create_app(make_container(settings=settings))
         with TestClient(app) as client:
             resp = client.get("/v1/models", headers={"Authorization": "Bearer TOK", "X-Actor-Id": "u1"})
             self.assertEqual(resp.status_code, 200)

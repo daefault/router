@@ -17,6 +17,8 @@ _BLOCK_RE = re.compile(r"(BLOCK_POLICY_TRIGGER|TOP_SECRET_BLOCK)", re.IGNORECASE
 
 
 class StubDlpClient:
+    """DLP внутри процесса для тестов. Сервис ходит в DLP по HTTP: dlp/http_client.py."""
+
     def __init__(
         self,
         *,
@@ -46,6 +48,9 @@ class StubDlpClient:
 
     async def is_ready(self) -> bool:
         return self._ready
+
+    async def aclose(self) -> None:
+        return None
 
     async def check_batch(
         self, request_id: str, fragments: Sequence[DlpFragment], timeout_seconds: float

@@ -1,10 +1,62 @@
-# Локальный стенд: API Router + Redis + воркер + заглушка DLP.
+# Локальный стенд: API Router, воркер, два Redis и заглушка DLP.
 # Запуск: docker compose up -d --build
 # Проверка готовности: curl http://localhost:8000/health/ready
 
+# API и воркер - два процесса с одним кодом и одними настройками.
+x-router-env: &router-env
+  ROUTER_K1_SERVICE_TOKEN: ${ROUTER_K1_SERVICE_TOKEN:-SYNTHETIC-K1-SERVICE-TOKEN}
+  ROUTER_HMAC_KEY: ${ROUTER_HMAC_KEY:-local-router-hmac-key-v1}
+  ROUTER_PROVIDER_ID: ${ROUTER_PROVIDER_ID:-mock}
+  ROUTER_PROVIDER_ADAPTER: ${ROUTER_PROVIDER_ADAPTER:-mock}
+  ROUTER_MODELS_CONFIG: ${ROUTER_MODELS_CONFIG:-}
+  ROUTER_DEFAULT_MODEL_ID: ${ROUTER_DEFAULT_MODEL_ID:-demo-model}
+  ROUTER_DEFAULT_MAX_OUTPUT_TOKENS: ${ROUTER_DEFAULT_MAX_OUTPUT_TOKENS:-1024}
+  ROUTER_WORKER_CONCURRENCY: ${ROUTER_WORKER_CONCURRENCY:-8}
+  ROUTER_WORKER_LEASE_SECONDS: ${ROUTER_WORKER_LEASE_SECONDS:-15}
+  REDIS_EPHEMERAL_URL: redis://redis-ephemeral:6379/0
+  REDIS_DURABLE_URL: redis://redis-durable:6379/0
+  MAX_BODY_BYTES: ${MAX_BODY_BYTES:-524288}
+  MAX_TEXT_BYTES: ${MAX_TEXT_BYTES:-65536}
+  MAX_CONTEXT_MESSAGES: ${MAX_CONTEXT_MESSAGES:-20}
+  MAX_ATTACHMENTS: ${MAX_ATTACHMENTS:-4}
+  MAX_QUEUE_LENGTH: ${MAX_QUEUE_LENGTH:-100}
+  QUEUE_WAIT_TIMEOUT_S: ${QUEUE_WAIT_TIMEOUT_S:-30}
+  OPERATION_DEADLINE_S: ${OPERATION_DEADLINE_S:-180}
+  REQUEST_RAW_TTL_S: ${REQUEST_RAW_TTL_S:-600}
+  RESULT_TTL_S: ${RESULT_TTL_S:-600}
+  REPLAY_TTL_S: ${REPLAY_TTL_S:-86400}
+  DLP_BASE_URL: http://dlp-stub:8001
+  DLP_TOKEN: ${DLP_TOKEN:-local-dlp-token}
+  DLP_VERIFY: ${DLP_VERIFY:-true}
+  DLP_CA_FILE: ${DLP_CA_FILE:-}
+  DLP_TASK_DEADLINE_S: ${DLP_TASK_DEADLINE_S:-20}
+  DLP_POLL_START_S: ${DLP_POLL_START_S:-0.25}
+  DLP_POLL_MAX_S: ${DLP_POLL_MAX_S:-1.0}
+  DLP_POLL_JITTER: ${DLP_POLL_JITTER:-0.2}
+  DLP_HTTP_TIMEOUT_S: ${DLP_HTTP_TIMEOUT_S:-5}
+  DLP_READY_TIMEOUT_S: ${DLP_READY_TIMEOUT_S:-2}
+  LOG_LEVEL: ${LOG_LEVEL:-INFO}
+
 services:
-  redis:
-    image: redis:7-alpine
+  # Снимки запросов и ответы. На диск не пишет.
+  redis-ephemeral:
+    image: redis:7.4-alpine@sha256:7f7d30b7fdd09467bac58198a1f166dd69789d348d4fe859cccb20e0cf287fbe
+    command: ["redis-server", "--save", "", "--appendonly", "no"]
+    tmpfs:
+      - /data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 2s
+      timeout: 2s
+      retries: 15
+
+  # Очередь, состояния и отпечатки, текста нет. Отметка dispatching должна попасть
+  # на диск до вызова модели, поэтому appendfsync always.
+  redis-durable:
+    image: redis:7.4-alpine@sha256:7f7d30b7fdd09467bac58198a1f166dd69789d348d4fe859cccb20e0cf287fbe
+    command: ["redis-server", "--appendonly", "yes", "--appendfsync", "always"]
+    volumes:
+      - redis-durable-data:/data
     healthcheck:
       test: ["CMD", "redis-cli", "ping"]
       interval: 2s
@@ -35,32 +87,15 @@ services:
   api:
     build: .
     command: uvicorn app.main:app --host 0.0.0.0 --port 8000
-    environment:
-      ROUTER_K1_SERVICE_TOKEN: ${ROUTER_K1_SERVICE_TOKEN:-SYNTHETIC-K1-SERVICE-TOKEN}
-      ROUTER_PROVIDER_ID: ${ROUTER_PROVIDER_ID:-mock}
-      ROUTER_PROVIDER_ADAPTER: ${ROUTER_PROVIDER_ADAPTER:-mock}
-      ROUTER_DEFAULT_MODEL_ID: ${ROUTER_DEFAULT_MODEL_ID:-demo-model}
-      ROUTER_DEFAULT_MAX_OUTPUT_TOKENS: ${ROUTER_DEFAULT_MAX_OUTPUT_TOKENS:-1024}
-      REDIS_URL: redis://redis:6379/0
-      MAX_BODY_BYTES: ${MAX_BODY_BYTES:-524288}
-      MAX_TEXT_BYTES: ${MAX_TEXT_BYTES:-65536}
-      MAX_CONTEXT_MESSAGES: ${MAX_CONTEXT_MESSAGES:-20}
-      MAX_ATTACHMENTS: ${MAX_ATTACHMENTS:-4}
-      MAX_QUEUE_LENGTH: ${MAX_QUEUE_LENGTH:-100}
-      REQUEST_RAW_TTL_S: ${REQUEST_RAW_TTL_S:-600}
-      RESULT_TTL_S: ${RESULT_TTL_S:-600}
-      REPLAY_TTL_S: ${REPLAY_TTL_S:-86400}
-      ROUTER_HMAC_KEY: ${ROUTER_HMAC_KEY:-local-router-hmac-key-v1}
-      DLP_BASE_URL: http://dlp-stub:8001
-      DLP_TOKEN: ${DLP_TOKEN:-local-dlp-token}
-      DLP_VERIFY: ${DLP_VERIFY:-true}
-      DLP_CA_FILE: ${DLP_CA_FILE:-}
-      DLP_READY_TIMEOUT_S: ${DLP_READY_TIMEOUT_S:-2}
-      LOG_LEVEL: ${LOG_LEVEL:-INFO}
+    environment: *router-env
     ports:
       - "8000:8000"
-    depends_on:
-      redis:
+    depends_on: &router-deps
+      redis-ephemeral:
+        condition: service_healthy
+      redis-durable:
+        condition: service_healthy
+      dlp-stub:
         condition: service_healthy
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request,sys;sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8000/health/live',timeout=2).status==200 else 1)"]
@@ -70,23 +105,10 @@ services:
 
   worker:
     build: .
-    command: python -m app.worker.main
-    environment:
-      REDIS_URL: redis://redis:6379/0
-      DLP_BASE_URL: http://dlp-stub:8001
-      DLP_TOKEN: ${DLP_TOKEN:-local-dlp-token}
-      DLP_VERIFY: ${DLP_VERIFY:-true}
-      DLP_CA_FILE: ${DLP_CA_FILE:-}
-      DLP_TASK_DEADLINE_S: ${DLP_TASK_DEADLINE_S:-20}
-      DLP_POLL_START_S: ${DLP_POLL_START_S:-0.25}
-      DLP_POLL_MAX_S: ${DLP_POLL_MAX_S:-1.0}
-      DLP_POLL_JITTER: ${DLP_POLL_JITTER:-0.2}
-      DLP_HTTP_TIMEOUT_S: ${DLP_HTTP_TIMEOUT_S:-5}
-      QUEUE_WAIT_TIMEOUT_S: ${QUEUE_WAIT_TIMEOUT_S:-30}
-      OPERATION_DEADLINE_S: ${OPERATION_DEADLINE_S:-180}
-      LOG_LEVEL: ${LOG_LEVEL:-INFO}
-    depends_on:
-      redis:
-        condition: service_healthy
-      dlp-stub:
-        condition: service_healthy
+    command: python -m app.workers.main
+    environment: *router-env
+    stop_grace_period: 30s
+    depends_on: *router-deps
+
+volumes:
+  redis-durable-data:

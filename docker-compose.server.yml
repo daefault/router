@@ -1,0 +1,55 @@
+# Router на машине, где Redis уже запущен отдельно (/opt/router-infra).
+# Запуск: docker compose -f docker-compose.server.yml up -d --build
+#
+# Адреса и пароли Redis, токены и ключ отпечатков лежат в .env рядом с этим файлом.
+# В Git он не попадает. Когда Redis переедет на другую машину, поменяются только
+# REDIS_EPHEMERAL_URL и REDIS_DURABLE_URL.
+
+name: router
+
+x-router: &router
+  image: router:local
+  env_file: .env
+  networks: [infra]
+  read_only: true
+  tmpfs:
+    - /tmp
+  security_opt:
+    - no-new-privileges:true
+  cap_drop:
+    - ALL
+  restart: unless-stopped
+  stop_grace_period: 30s
+
+services:
+  api:
+    <<: *router
+    build: .
+    # Порт открыт только на самой машине. Наружу его выводит nginx стенда или туннель SSH.
+    ports:
+      - "127.0.0.1:8000:8000"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request,sys;sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8000/health/live',timeout=2).status==200 else 1)"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  worker:
+    <<: *router
+    command: python -m app.workers.main
+    depends_on:
+      api:
+        condition: service_healthy
+
+  # Пока нет адреса настоящей DLP. Потом сервис убираем и меняем DLP_BASE_URL.
+  dlp-stub:
+    <<: *router
+    command: uvicorn dlp_stub.asgi:app --host 0.0.0.0 --port 8001
+    depends_on:
+      api:
+        condition: service_healthy
+
+networks:
+  infra:
+    name: router-infra
+    external: true

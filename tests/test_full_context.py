@@ -11,12 +11,13 @@ import uuid
 from fastapi.testclient import TestClient
 
 from app.core.config import RouterSettings
+from app.domain.dlp_context import CheckedContext
+from app.domain.dlp_package import PackageLimitError, build_package
 from app.domain.models import DlpCheckResult, DlpFragment, DlpIncident
 from app.infrastructure.dlp_stub import StubDlpClient
 from app.infrastructure.mock_provider import MockProviderAdapter
-from app.main import build_router_container, create_app
-from app.worker.dlp_context import CheckedContext
-from app.worker.dlp_package import PackageLimitError, build_package
+from app.main import create_app
+from tests.support import make_container
 
 TOKEN = "SYNTHETIC-K1-TEST-TOKEN"
 HEADERS = {
@@ -47,6 +48,9 @@ class PartialDlp:
     async def is_ready(self) -> bool:
         return True
 
+    async def aclose(self) -> None:
+        return None
+
     async def check_batch(
         self, request_id: str, fragments: Any, timeout_seconds: float
     ) -> DlpCheckResult:
@@ -68,12 +72,12 @@ class FullContextTest(unittest.TestCase):
     def setUp(self) -> None:
         self.dlp = RecordingDlp()
         self.mock = MockProviderAdapter()
-        self.container = build_router_container(
+        self.container = make_container(
             settings=RouterSettings(k1_service_token=TOKEN, max_pending_jobs=20),
             dlp_client=self.dlp,
             provider_adapter=self.mock,
         )
-        self.app = create_app(container=self.container, run_background_worker=False)
+        self.app = create_app(self.container)
         self.client = TestClient(self.app)
         self.client.__enter__()
 
@@ -81,7 +85,7 @@ class FullContextTest(unittest.TestCase):
         self.client.__exit__(None, None, None)
 
     def _drain(self) -> None:
-        asyncio.run(self.container.worker.drain())
+        asyncio.run(self.container.build_worker().drain())
 
     def _payload(self, **overrides: Any) -> dict[str, Any]:
         payload: dict[str, Any] = {
@@ -183,18 +187,18 @@ class FullContextTest(unittest.TestCase):
     def test_lost_fragment_is_invalid_response_and_never_calls_model(self) -> None:
         dlp = PartialDlp()
         mock = MockProviderAdapter()
-        container = build_router_container(
+        container = make_container(
             settings=RouterSettings(k1_service_token=TOKEN),
             dlp_client=dlp,
             provider_adapter=mock,
         )
-        app = create_app(container=container, run_background_worker=False)
+        app = create_app(container)
         with TestClient(app) as client:
             payload = self._payload(
                 context=[{"role": "user", "content": "Позвони +7 900 000-00-00"}]
             )
             self.assertEqual(client.post("/v1/requests", json=payload, headers=HEADERS).status_code, 202)
-            asyncio.run(container.worker.drain())
+            asyncio.run(container.build_worker().drain())
             body = client.get(f"/v1/requests/{payload['request_id']}", headers=HEADERS).json()
         self.assertEqual(body["status"], "failed")
         self.assertEqual(body["error"]["code"], "DLP_INVALID_RESPONSE")

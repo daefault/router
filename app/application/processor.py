@@ -1,17 +1,17 @@
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from datetime import datetime
 import logging
-import time
 
-from app.application.ports import DlpClientPort, JobStorePort
+from app.application.ports import DlpClientPort
 from app.core.config import RouterSettings
 from app.core.errors import ErrorCode, safe_message_for
 from app.core.safe_logging import get_safe_logger, log_safe_event
 from app.domain.models import (
     Capability,
     CheckedRequest,
+    Completion,
     DlpCheckResult,
     ProviderAdapter,
     ProviderError,
@@ -19,9 +19,10 @@ from app.domain.models import (
     TerminalResult,
     utc_now,
 )
+from app.domain.dlp_context import check_and_restore_context
+from app.domain.dlp_package import PackageLimitError, build_package
+from app.domain.operation import JobLease
 from app.domain.routing_policy import select_single_model
-from app.worker.dlp_context import check_and_restore_context
-from app.worker.dlp_package import PackageLimitError, build_package
 
 _ADAPTER_CODE_MAP: dict[str, str] = {
     "MODEL_UNAVAILABLE": ErrorCode.MODEL_UNAVAILABLE.value,
@@ -34,8 +35,24 @@ _ADAPTER_CODE_MAP: dict[str, str] = {
 }
 
 
+def failed_result(
+    source: RouterJob | JobLease, code: str, *, model_id: str | None = None
+) -> TerminalResult:
+    return TerminalResult(
+        request_id=source.request_id,
+        chat_id=source.chat_id,
+        status="failed",
+        model_id=model_id,
+        error_code=str(code),
+        error_message=safe_message_for(code),
+    )
+
+
 class RequestProcessor:
-    """Runs one queued job: DLP check -> Sprint 2 single-model gate -> K3 complete -> save result."""
+    """Runs one job: DLP check -> Sprint 2 single-model gate -> K3 complete.
+
+    Only decides how the job ends. Queue, lease and saving the result belong to RequestWorker.
+    """
 
     def __init__(
         self,
@@ -43,17 +60,13 @@ class RequestProcessor:
         settings: RouterSettings,
         dlp_client: DlpClientPort,
         provider_adapter: ProviderAdapter,
-        job_store: JobStorePort,
         clock: Callable[[], datetime] = utc_now,
-        monotonic: Callable[[], float] = time.monotonic,
         logger: logging.Logger | None = None,
     ) -> None:
         self._settings = settings
         self._dlp = dlp_client
         self._adapter = provider_adapter
-        self._jobs = job_store
         self._clock = clock
-        self._monotonic = monotonic
         self._logger = logger or get_safe_logger("router.worker")
         self._catalog: tuple[Capability, ...] = ()
 
@@ -70,14 +83,14 @@ class RequestProcessor:
     def list_models(self) -> tuple[Capability, ...]:
         return self._catalog
 
-    async def process(self, job: RouterJob) -> TerminalResult:
-        existing = self._jobs.get_terminal(job.request_id)
-        if existing is not None:
-            return existing
-
-        started = self._monotonic()
-        deadline = started + self._settings.operation_deadline_seconds
-
+    async def process(
+        self,
+        job: RouterJob,
+        *,
+        deadline: datetime,
+        mark_dispatching: Callable[[], Awaitable[None]],
+    ) -> TerminalResult:
+        """mark_dispatching записывает отметку на диск и бросает исключение, если задачу забрали."""
         record = {
             "request_id": job.request_id,
             "text": job.text,
@@ -89,13 +102,18 @@ class RequestProcessor:
         try:
             package = build_package(record)
         except (PackageLimitError, ValueError):
-            return self._finish_fail(job, ErrorCode.CONTEXT_UNSAFE.value, started)
+            return failed_result(job, ErrorCode.CONTEXT_UNSAFE)
         if not package.fragments:
-            return self._finish_fail(job, ErrorCode.CONTEXT_UNSAFE.value, started)
+            return failed_result(job, ErrorCode.CONTEXT_UNSAFE)
 
+        remaining = (deadline - self._clock()).total_seconds()
+        if remaining <= 0:
+            return failed_result(job, ErrorCode.TIMEOUT)
         try:
             dlp_res = await self._dlp.check_batch(
-                job.request_id, package.fragments, self._settings.dlp_deadline_seconds
+                job.request_id,
+                package.fragments,
+                min(self._settings.dlp_deadline_seconds, remaining),
             )
         except Exception:
             dlp_res = DlpCheckResult(job.request_id, "failed", error_code=ErrorCode.DLP_UNAVAILABLE.value)
@@ -106,15 +124,16 @@ class RequestProcessor:
         )
 
         if outcome.status == "blocked":
-            res = TerminalResult(job.request_id, job.chat_id, "blocked", reason_code=ErrorCode.DLP_POLICY.value)
-            return self._commit(job, res, started)
+            return TerminalResult(
+                job.request_id, job.chat_id, "blocked", reason_code=ErrorCode.DLP_POLICY.value
+            )
+        # Сначала общий срок: если он вышел, код TIMEOUT, даже когда из-за него оборвали DLP.
+        if self._clock() >= deadline:
+            return failed_result(job, ErrorCode.TIMEOUT)
         if outcome.status != "approved" or outcome.context is None:
-            return self._finish_fail(job, outcome.code or ErrorCode.DLP_UNAVAILABLE.value, started)
-
-        if self._monotonic() >= deadline:
-            return self._finish_fail(job, ErrorCode.TIMEOUT.value, started)
+            return failed_result(job, outcome.code or ErrorCode.DLP_UNAVAILABLE)
         if outcome.expires_at is not None and outcome.expires_at <= self._clock():
-            return self._finish_fail(job, ErrorCode.DLP_EXPIRED.value, started)
+            return failed_result(job, ErrorCode.DLP_EXPIRED)
 
         checked_messages = outcome.context.messages
         choice = select_single_model(
@@ -126,7 +145,7 @@ class RequestProcessor:
             default_max_output_tokens=self._settings.default_max_output_tokens,
         )
         if choice.capability is None:
-            return self._finish_fail(job, choice.error_code or ErrorCode.MODEL_UNAVAILABLE.value, started)
+            return failed_result(job, choice.error_code or ErrorCode.MODEL_UNAVAILABLE)
 
         cap = choice.capability
         checked_req = CheckedRequest(
@@ -136,6 +155,7 @@ class RequestProcessor:
             max_output_tokens=choice.max_output_tokens,
         )
 
+        await mark_dispatching()
         try:
             completion = await self._adapter.complete(checked_req)
         except ProviderError as err:
@@ -144,21 +164,22 @@ class RequestProcessor:
                 if err.outcome == "unknown"
                 else _ADAPTER_CODE_MAP.get(err.code, ErrorCode.PROVIDER_ERROR.value)
             )
-            return self._finish_fail(job, code, started, model_id=cap.model_id)
+            return failed_result(job, code, model_id=cap.model_id)
         except Exception:
-            return self._finish_fail(job, ErrorCode.UNKNOWN_OUTCOME.value, started, model_id=cap.model_id)
+            return failed_result(job, ErrorCode.UNKNOWN_OUTCOME, model_id=cap.model_id)
 
         valid = (
-            completion.request_id == job.request_id
+            isinstance(completion, Completion)
+            and completion.request_id == job.request_id
             and completion.model_id == cap.model_id
             and completion.finish_reason in ("stop", "length", "unknown")
             and isinstance(completion.text, str)
             and bool(completion.text)
         )
         if not valid:
-            return self._finish_fail(job, ErrorCode.PROVIDER_ERROR.value, started, model_id=cap.model_id)
+            return failed_result(job, ErrorCode.PROVIDER_ERROR, model_id=cap.model_id)
 
-        res = TerminalResult(
+        return TerminalResult(
             request_id=job.request_id,
             chat_id=job.chat_id,
             status="done",
@@ -166,29 +187,3 @@ class RequestProcessor:
             answer=completion.text,
             usage=completion.usage,
         )
-        return self._commit(job, res, started)
-
-    def _finish_fail(
-        self, job: RouterJob, code: str, started: float, *, model_id: str | None = None
-    ) -> TerminalResult:
-        res = TerminalResult(
-            request_id=job.request_id,
-            chat_id=job.chat_id,
-            status="failed",
-            model_id=model_id,
-            error_code=code,
-            error_message=safe_message_for(code),
-        )
-        return self._commit(job, res, started)
-
-    def _commit(self, job: RouterJob, res: TerminalResult, started: float) -> TerminalResult:
-        self._jobs.save_terminal(job.request_id, res)
-        log_safe_event(
-            self._logger,
-            "request_finished",
-            request_id=job.request_id,
-            status=res.status,
-            code=res.error_code or res.reason_code or "OK",
-            duration_ms=int((self._monotonic() - started) * 1000),
-        )
-        return res

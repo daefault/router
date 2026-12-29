@@ -23,7 +23,7 @@ import httpx
 
 from app.domain.models import DlpIncident
 
-from .dlp_package import DlpFragment, DlpPackage
+from app.domain.dlp_package import DlpFragment, DlpPackage
 
 log = logging.getLogger(__name__)
 
@@ -107,8 +107,16 @@ class DlpClient:
     def close(self) -> None:
         self._client.close()
 
-    def check(self, package: DlpPackage) -> DlpResult:
-        deadline = self._monotonic() + self._deadline_s
+    def is_ready(self, timeout_s: float) -> bool:
+        try:
+            return self._client.get("/health/ready", timeout=timeout_s).status_code == 200
+        except httpx.HTTPError:
+            return False
+
+    def check(self, package: DlpPackage, deadline_s: float | None = None) -> DlpResult:
+        """deadline_s укорачивает срок из настроек, когда общее время операции на исходе."""
+        limit = self._deadline_s if deadline_s is None else min(self._deadline_s, deadline_s)
+        deadline = self._monotonic() + limit
         payload = package.as_payload()
         response = self._request(
             "POST",

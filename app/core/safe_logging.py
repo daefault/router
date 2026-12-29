@@ -26,14 +26,14 @@ class SafeJsonFormatter(logging.Formatter):
         return json.dumps(payload, ensure_ascii=False, sort_keys=True)
 
 
-def get_safe_logger(name: str = "router") -> logging.Logger:
+def get_safe_logger(name: str = "router", level: str = "INFO") -> logging.Logger:
     logger = logging.getLogger(name)
     if not any(getattr(h, "_is_safe_handler", False) for h in logger.handlers):
         handler = logging.StreamHandler()
         handler.setFormatter(SafeJsonFormatter())
         handler._is_safe_handler = True  # type: ignore[attr-defined]
         logger.addHandler(handler)
-        logger.setLevel(logging.INFO)
+        logger.setLevel(level.upper())
         logger.propagate = False
     return logger
 

@@ -9,8 +9,9 @@ from typing import Any
 import httpx
 import pytest
 
-from app.config import Settings
-from app.worker.dlp_client import (
+from app.core.config import RouterSettings
+from app.domain.dlp_package import DlpPackage
+from app.infrastructure.dlp.client import (
     CODE_DLP_EXPIRED,
     CODE_DLP_INVALID_RESPONSE,
     CODE_DLP_TIMEOUT,
@@ -19,7 +20,6 @@ from app.worker.dlp_client import (
     DlpClientError,
     DlpResult,
 )
-from app.worker.dlp_package import DlpPackage
 
 REQUEST_ID = "81823796-ec17-4911-a66e-062ac0a378b2"
 
@@ -45,7 +45,7 @@ def package() -> DlpPackage:
 
 
 def package_with_text(text: str = "Позвони +7 900 000-00-00") -> DlpPackage:
-    from app.worker.dlp_package import DlpFragment
+    from app.domain.dlp_package import DlpFragment
 
     return DlpPackage(
         request_id=REQUEST_ID,
@@ -375,7 +375,7 @@ def test_dlp_timing_values_come_from_settings(monkeypatch: pytest.MonkeyPatch) -
     monkeypatch.setenv("DLP_POLL_START_S", "0.01")
     monkeypatch.setenv("DLP_POLL_MAX_S", "0.02")
     monkeypatch.setenv("DLP_POLL_JITTER", "0")
-    settings = Settings.from_env()
+    settings = RouterSettings(_env_file=None)
 
     def handler(request: httpx.Request) -> httpx.Response:
         if request.method == "POST":
@@ -384,9 +384,9 @@ def test_dlp_timing_values_come_from_settings(monkeypatch: pytest.MonkeyPatch) -
 
     client, _ = make_client(
         handler,
-        deadline_s=settings.dlp_task_deadline_s,
-        poll_start_s=settings.dlp_poll_start_s,
-        poll_max_s=settings.dlp_poll_max_s,
+        deadline_s=settings.dlp_deadline_seconds,
+        poll_start_s=settings.dlp_poll_start_seconds,
+        poll_max_s=settings.dlp_poll_max_seconds,
         poll_jitter=settings.dlp_poll_jitter,
     )
     try:
@@ -436,7 +436,7 @@ def test_base_url_and_token_are_read_from_settings(
 ) -> None:
     monkeypatch.setenv("DLP_BASE_URL", base_url)
     monkeypatch.setenv("DLP_TOKEN", token)
-    settings = Settings.from_env()
+    settings = RouterSettings(_env_file=None)
     seen: list[httpx.Request] = []
 
     def handler(request: httpx.Request) -> httpx.Response:

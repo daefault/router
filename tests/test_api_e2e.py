@@ -14,7 +14,9 @@ from app.core.config import RouterSettings
 from app.core.safe_logging import ALLOWED_LOG_FIELDS, SafeJsonFormatter
 from app.infrastructure.dlp_stub import StubDlpClient
 from app.infrastructure.mock_provider import MockProviderAdapter
-from app.main import build_router_container, create_app
+from app.main import create_app
+from app.workers.main import serve
+from tests.support import make_container
 
 TOKEN = "SYNTHETIC-K1-TEST-TOKEN"
 ACTOR_A = "user-alice"
@@ -42,13 +44,13 @@ class TestApiEndToEndM2(unittest.TestCase):
 
         self.dlp = StubDlpClient()
         self.mock = MockProviderAdapter(logger=self.logger)
-        self.container = build_router_container(
+        self.container = make_container(
             settings=RouterSettings(k1_service_token=TOKEN, max_pending_jobs=5),
             dlp_client=self.dlp,
             provider_adapter=self.mock,
             logger=self.logger,
         )
-        self.app = create_app(container=self.container, run_background_worker=False)
+        self.app = create_app(self.container)
         self.client = TestClient(self.app)
         self.client.__enter__()
 
@@ -56,7 +58,7 @@ class TestApiEndToEndM2(unittest.TestCase):
         self.client.__exit__(None, None, None)
 
     def _drain(self) -> None:
-        asyncio.run(self.container.worker.drain())
+        asyncio.run(self.container.build_worker().drain())
 
     def test_health_ready_and_models_catalog(self) -> None:
         self.assertEqual(self.client.get("/health/live").json(), {"status": "ok"})
@@ -114,7 +116,7 @@ class TestApiEndToEndM2(unittest.TestCase):
         self.assertEqual(self.client.get(f"/v1/requests/{rid}", headers=_headers(ACTOR_B)).status_code, 404)
         self.assertEqual(self.client.post("/v1/requests", json=payload, headers=_headers(ACTOR_B)).status_code, 404)
 
-        self.container.job_store.evict_result(rid)
+        self.container.store.drop_answer(rid)
         self.assertEqual(self.client.get(f"/v1/requests/{rid}", headers=_headers()).status_code, 410)
         self.assertEqual(self.client.post("/v1/requests", json=payload, headers=_headers()).status_code, 410)
 
@@ -229,25 +231,22 @@ class TestApiEndToEndM2(unittest.TestCase):
         )
         self.dlp.set_ready(True)
 
-    def test_background_worker_runs_in_lifespan(self) -> None:
-        app = create_app(
-            container=build_router_container(settings=RouterSettings(k1_service_token=TOKEN)),
-            run_background_worker=True,
-            worker_poll_interval_seconds=0.01,
-        )
-        with TestClient(app) as client:
-            rid = _uid()
-            self.assertEqual(
-                client.post(
-                    "/v1/requests",
-                    json={"request_id": rid, "chat_id": "c-bg", "text": "Привет", "allowed_model_ids": ["demo-model"]},
-                    headers=_headers(),
-                ).status_code,
-                202,
-            )
-            deadline = time.monotonic() + 2.0
+    def test_worker_process_takes_job_and_stops_on_signal(self) -> None:
+        rid = _uid()
+        payload = {"request_id": rid, "chat_id": "c-bg", "text": "Привет", "allowed_model_ids": ["demo-model"]}
+        self.assertEqual(self.client.post("/v1/requests", json=payload, headers=_headers()).status_code, 202)
+
+        async def run_worker() -> None:
+            stop = asyncio.Event()
+            process = asyncio.create_task(serve(self.container, stop))
+            deadline = time.monotonic() + 5.0
             while time.monotonic() < deadline:
-                if client.get(f"/v1/requests/{rid}", headers=_headers()).json()["status"] == "done":
-                    return
-                time.sleep(0.02)
-            self.fail("Background worker did not complete job in time")
+                view = await self.container.store.lookup(request_id=rid, actor_id=ACTOR_A)
+                if view.status == "terminal":
+                    break
+                await asyncio.sleep(0.01)
+            stop.set()
+            await asyncio.wait_for(process, timeout=5.0)
+
+        asyncio.run(run_worker())
+        self.assertEqual(self.client.get(f"/v1/requests/{rid}", headers=_headers()).json()["status"], "done")
